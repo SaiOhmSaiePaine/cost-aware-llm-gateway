@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from src.api import health, router
-from src.api.dependencies import GatewayServices
+from src.api.dependencies import GatewayServices, TokenBucketLimiter
 from src.cache.embedder import OnnxEmbedder
 from src.cache.redis_client import create_redis_client, ensure_vector_index
 from src.cache.semantic_cache import SemanticCache
@@ -20,7 +20,7 @@ from src.client.vllm_client import OpenAICompatibleClient
 from src.config import Settings, get_settings
 
 from src.routing.circuit_breaker import CircuitBreaker
-from src.routing.router import ModelRouter
+from src.routing.router import LocalOverloadedError, ModelRouter
 
 from src.telemetry.logger import configure_logging
 from src.telemetry.stats import GatewayStats
@@ -50,6 +50,7 @@ def _build_services(settings: Settings) -> GatewayServices:
         cache=SemanticCache(redis, settings),
         router=model_router,
         stats=GatewayStats(),
+        limiter=TokenBucketLimiter(settings.user_rate_limit_rpm, settings.user_rate_limit_burst),
     )
 
 
@@ -76,12 +77,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title=get_settings().app_name, 
+    settings = get_settings()
+    app = FastAPI(title=settings.app_name, 
                   version="0.7.0", 
                   lifespan=lifespan)
     
     app.add_middleware(CORSMiddleware, 
-                       allow_origins=["*"], 
+                       allow_origins=settings.cors_origins, 
                        allow_methods=["*"], 
                        allow_headers=["*"],
                        expose_headers=["X-Gateway-Route", "X-Gateway-Latency-Ms", "X-Gateway-Cache-Hit"])
@@ -89,7 +91,8 @@ def create_app() -> FastAPI:
     @app.exception_handler(UpstreamError)
     async def _upstream_error_handler(request: Request, exc: UpstreamError) -> JSONResponse:
         services = request.app.state.services
-        services.stats.record_upstream_error(services.router.breaker.state)
+        user = getattr(request.state, "user", "anonymous")
+        services.stats.record_upstream_error(services.router.breaker.state, user=user)
         logger.error("all_upstreams_failed", 
                      extra={"provider": exc.provider, 
                             "error": str(exc)})
@@ -98,6 +101,17 @@ def create_app() -> FastAPI:
             status_code=503,
             content={"error": {"message": "All model backends are unavailable.", 
                                "type": "upstream_unavailable"}},
+        )
+
+    @app.exception_handler(LocalOverloadedError)
+    async def _local_overloaded_handler(request: Request, exc: LocalOverloadedError) -> JSONResponse:
+        services = request.app.state.services
+        user = getattr(request.state, "user", "anonymous")
+        services.stats.record_rate_limit("LOCAL_OVERLOADED", user=user)
+        logger.warning("local_model_overloaded", extra={"error": str(exc)})
+        return JSONResponse(
+            status_code=429,
+            content={"error": {"message": str(exc), "type": "local_overloaded"}},
         )
 
     app.include_router(router.router)

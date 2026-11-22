@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 
-from src.api.dependencies import GatewayServices, get_services
+from src.api.dependencies import GatewayServices, authenticate_and_rate_limit, get_services
 from src.api.schemas import (
     AssistantMessage,
     ChatCompletionRequest,
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 ServicesDep = Annotated[GatewayServices, Depends(get_services)]
+UserDep = Annotated[str, Depends(authenticate_and_rate_limit)]
 _MAX_CACHEABLE_CHARS = 1000
 
 
@@ -54,6 +55,7 @@ async def chat_completions(
     response: Response,
     background_tasks: BackgroundTasks,
     services: ServicesDep,
+    user: UserDep,
 ) -> ChatCompletionResponse:
     
     if body.stream:
@@ -61,13 +63,15 @@ async def chat_completions(
 
     start = time.perf_counter()
     stats, settings, breaker = services.stats, services.settings, services.router.breaker
+    simulate_outage = body.simulate_cloud_outage and settings.allow_outage_simulation
+    cache_owner = user if settings.api_keys else ""  # per-tenant cache with keys; shared cache when auth is off
     turns = body.to_turns()
     prompt = "\n".join(t.content for t in turns if t.role == "user")
     system_prompt = "\n".join(t.content for t in turns if t.role == "system")
 
     # --- Stage 1 & 2: embed, classify tier, and look up tier-isolated semantic cache ---
     use_cache = (
-        not body.simulate_cloud_outage
+        not simulate_outage
         and body.max_tokens is None
         and body.temperature is None
         and [t.role for t in turns if t.role != "system"] == ["user"]
@@ -80,7 +84,9 @@ async def chat_completions(
     complexity = services.router.classify(prompt, vector=vector, model=body.model)
     target_route = RouteTarget.CLOUD if complexity.tier is RouteTier.CLOUD_FRONTIER else RouteTarget.LOCAL
     lookup = (
-        await services.cache.lookup(prompt, vector, system_prompt=system_prompt, route=target_route)
+        await services.cache.lookup(
+            prompt, vector, system_prompt=system_prompt, route=target_route, user=cache_owner
+        )
         if use_cache and vector is not None
         else None
     )
@@ -90,8 +96,11 @@ async def chat_completions(
         
     if lookup is not None and lookup.hit and lookup.answer is not None:
         latency_ms = _elapsed_ms(start)
+        est_prompt = max(1, len(prompt) // 4)
+        est_completion = max(1, len(lookup.answer) // 4)
+        saved_usd = settings.cloud_token_cost(est_prompt, est_completion)
         stats.record_cache_hit(
-            RouteTarget.CACHE, latency_ms, settings.cloud_cost_per_request_usd, breaker.state
+            RouteTarget.CACHE, latency_ms, saved_usd, breaker.state, user=user
         )
         logger.info(
             "chat_completion",
@@ -119,7 +128,7 @@ async def chat_completions(
     dispatch = await services.router.dispatch(
         turns,
         complexity.tier,
-        body.simulate_cloud_outage,
+        simulate_outage,
         max_tokens=body.max_tokens,
         temperature=body.temperature,
     )
@@ -132,16 +141,22 @@ async def chat_completions(
         and dispatch.result.finish_reason == "stop"
     ):
         background_tasks.add_task(
-            services.cache.store, prompt, dispatch.result.text, vector, system_prompt, dispatch.route
+            services.cache.store, prompt, dispatch.result.text, vector, system_prompt, dispatch.route, cache_owner
         )
 
     latency_ms = _elapsed_ms(start)
+    p_tok, c_tok = dispatch.result.prompt_tokens, dispatch.result.completion_tokens
+    cloud_baseline = settings.cloud_token_cost(p_tok, c_tok)
     stats.record_dispatch(
         dispatch.route,
         latency_ms,
-        settings.cloud_cost_per_request_usd - dispatch.cost_usd,
+        cloud_baseline - dispatch.cost_usd,
         breaker.state,
         failover=dispatch.failover_triggered,
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        cost_usd=dispatch.cost_usd,
+        user=user,
     )
     logger.info(
         "chat_completion",

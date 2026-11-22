@@ -11,8 +11,13 @@ EMBED_LATENCY_BUCKETS = (0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1)
 
 REQUESTS_TOTAL = Counter(
     "gateway_requests_total",
-    "Total chat completion requests processed by route, cache hit, and failover status.",
-    labelnames=("route_target", "cache_hit", "failover"),
+    "Total chat completion requests processed by route, cache hit, failover status, and user.",
+    labelnames=("route_target", "cache_hit", "failover", "user"),
+)
+TOKENS_TOTAL = Counter(
+    "gateway_tokens_total",
+    "Total LLM tokens processed by route, token kind, and user.",
+    labelnames=("route", "kind", "user"),
 )
 REQUEST_LATENCY_SECONDS = Histogram(
     "gateway_request_latency_seconds",

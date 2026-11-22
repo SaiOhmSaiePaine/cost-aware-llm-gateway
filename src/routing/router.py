@@ -1,4 +1,5 @@
 """Routing policy engine: complexity tier -> backend, with circuit-breaker failover."""
+import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -6,7 +7,7 @@ from enum import StrEnum
 
 from src.client.base import ChatTurn, LLMClient, LLMResult, UpstreamError
 from src.config import Settings
-from src.routing.circuit_breaker import CircuitBreaker
+from src.routing.circuit_breaker import BreakerState, CircuitBreaker
 from src.routing.classifier import (
     ComplexityResult,
     RouteTier,
@@ -38,6 +39,10 @@ class DispatchResult:
         return self.route in (RouteTarget.LOCAL_FAILOVER, RouteTarget.LOCAL_CIRCUIT_OPEN)
 
 
+class LocalOverloadedError(Exception):
+    """Raised when the local model concurrency slots and queue are full."""
+
+
 class ModelRouter:
     """Decides the tier for a prompt and executes it with graceful degradation."""
 
@@ -54,6 +59,9 @@ class ModelRouter:
         self._breaker = breaker
         self._settings = settings
         self._centroids = centroids
+        self._local_sem = asyncio.Semaphore(settings.local_max_concurrent)
+        self._cloud_sem = asyncio.Semaphore(settings.cloud_max_concurrent)
+        self._local_in_flight = 0
 
     @property
     def breaker(self) -> CircuitBreaker:
@@ -63,7 +71,7 @@ class ModelRouter:
         self._centroids = centroids
 
     def is_explicit_override(self, model: str) -> bool:
-        return model.strip().lower() in {
+        return self._settings.allow_model_override and model.strip().lower() in {
             "local",
             "cloud",
             self._settings.local_model.lower(),
@@ -79,6 +87,8 @@ class ModelRouter:
             vector=vector,
             centroids=self._centroids,
         )
+        if not self._settings.allow_model_override:
+            return result
         target = model.strip().lower()
         
         if target in {"local", self._settings.local_model.lower()}:
@@ -120,8 +130,16 @@ class ModelRouter:
         max_tokens: int | None = None,
         temperature: float | None = None,
     ) -> DispatchResult:
-        result = await self._local.complete(messages, max_tokens=max_tokens, temperature=temperature)
-        return DispatchResult(result=result, route=route, cost_usd=self._settings.local_cost_per_request_usd)
+        if self._local_in_flight >= self._settings.local_max_concurrent + self._settings.local_max_queue:
+            raise LocalOverloadedError("Local model queue is full; try again shortly.")
+        self._local_in_flight += 1
+        try:
+            async with self._local_sem:
+                result = await self._local.complete(messages, max_tokens=max_tokens, temperature=temperature)
+        finally:
+            self._local_in_flight -= 1
+        cost_usd = self._settings.local_token_cost(result.prompt_tokens, result.completion_tokens)
+        return DispatchResult(result=result, route=route, cost_usd=cost_usd)
 
     async def _run_cloud_with_failover(
         self,
@@ -131,20 +149,41 @@ class ModelRouter:
         max_tokens: int | None = None,
         temperature: float | None = None,
     ) -> DispatchResult:
-        if not self._breaker.allow_request():
+        if self._breaker.state is BreakerState.OPEN:
             logger.info("circuit_open_bypass", extra={"state": self._breaker.state})
             return await self._run_local(
                 messages, RouteTarget.LOCAL_CIRCUIT_OPEN, max_tokens=max_tokens, temperature=temperature
             )
+        if simulate_cloud_outage:
+            logger.warning(
+                "cloud_failover",
+                extra={
+                    "error": f"[{self._cloud.name}] Simulated Cloud API Outage (503 Service Unavailable)",
+                    "failures": self._breaker.failure_count,
+                    "threshold": self._settings.breaker_failure_threshold,
+                    "state": self._breaker.state,
+                },
+            )
+            return await self._run_local(
+                messages, RouteTarget.LOCAL_FAILOVER, max_tokens=max_tokens, temperature=temperature
+            )
 
+        result: LLMResult | None = None
         try:
-            if simulate_cloud_outage:
-                self._breaker.release_probe()
-                raise UpstreamError(self._cloud.name, "Simulated Cloud API Outage (503 Service Unavailable)")
-            result = await self._cloud.complete(messages, max_tokens=max_tokens, temperature=temperature)
+            async with self._cloud_sem:
+                if self._breaker.allow_request():
+                    try:
+                        result = await self._cloud.complete(
+                            messages, max_tokens=max_tokens, temperature=temperature
+                        )
+                    except UpstreamError:
+                        self._breaker.record_failure()
+                        raise
+                    except BaseException:
+                        self._breaker.release_probe()
+                        raise
+                    self._breaker.record_success()
         except UpstreamError as exc:
-            if not simulate_cloud_outage:
-                self._breaker.record_failure()
             logger.warning(
                 "cloud_failover",
                 extra={
@@ -157,11 +196,12 @@ class ModelRouter:
             return await self._run_local(
                 messages, RouteTarget.LOCAL_FAILOVER, max_tokens=max_tokens, temperature=temperature
             )
-        except BaseException:
-            self._breaker.release_probe()
-            raise
 
-        self._breaker.record_success()
-        return DispatchResult(
-            result=result, route=RouteTarget.CLOUD, cost_usd=self._settings.cloud_cost_per_request_usd
-        )
+        if result is None:
+            logger.info("circuit_open_bypass", extra={"state": self._breaker.state})
+            return await self._run_local(
+                messages, RouteTarget.LOCAL_CIRCUIT_OPEN, max_tokens=max_tokens, temperature=temperature
+            )
+
+        cost_usd = self._settings.cloud_token_cost(result.prompt_tokens, result.completion_tokens)
+        return DispatchResult(result=result, route=RouteTarget.CLOUD, cost_usd=cost_usd)

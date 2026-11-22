@@ -4,10 +4,14 @@ import os
 
 from openai import OpenAI
 
+from src.config import get_settings
+
+
 def main() -> None:
+    api_key = os.environ.get("GATEWAY_API_KEY") or next(iter(get_settings().api_keys), "not-needed-local-gateway")
     client = OpenAI(
         base_url=os.environ.get("GATEWAY_BASE_URL", "http://localhost:8000/v1"),
-        api_key="not-needed-local-gateway",
+        api_key=api_key,
     )
 
     prompts = [

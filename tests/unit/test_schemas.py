@@ -89,3 +89,11 @@ def test_multi_turn_history_preserved_when_prompt_also_provided() -> None:
         {"messages": [{"role": "system", "content": "Hello"}], "prompt": "Hello"}
     )
     assert [(t.role, t.content) for t in req_sys.to_turns()] == [("system", "Hello"), ("user", "Hello")]
+
+
+def test_messages_list_exceeding_max_turns_rejected() -> None:
+    """Requests with >256 messages or >4096 max_tokens must fail validation."""
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest.model_validate({"messages": [{"role": "user", "content": "hi"}] * 257})
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest.model_validate({"prompt": "hi", "max_tokens": 4097})

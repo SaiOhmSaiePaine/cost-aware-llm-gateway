@@ -29,7 +29,7 @@
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
         "textMode": "auto"
       },
-      "title": "Total Requests",
+      "title": "Requests",
       "type": "stat",
       "targets": [
         {
@@ -66,7 +66,7 @@
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
         "textMode": "auto"
       },
-      "title": "Semantic Cache Hit Ratio",
+      "title": "Cache Hit %",
       "type": "stat",
       "targets": [
         {
@@ -99,7 +99,7 @@
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
         "textMode": "auto"
       },
-      "title": "Cumulative Cost Saved (USD)",
+      "title": "Cost Saved",
       "type": "stat",
       "targets": [
         {
@@ -179,7 +179,7 @@
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
         "textMode": "value"
       },
-      "title": "Cloud Circuit Breaker",
+      "title": "Circuit Breaker",
       "type": "stat",
       "targets": [
         {
@@ -203,7 +203,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "gridPos": { "h": 10, "w": 12, "x": 0, "y": 4 },
       "id": 6,
       "options": {
         "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom" },
@@ -244,7 +244,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "gridPos": { "h": 10, "w": 12, "x": 12, "y": 4 },
       "id": 7,
       "options": {
         "legend": { "calcs": ["sum"], "displayMode": "table", "placement": "bottom" },
@@ -269,7 +269,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
       "id": 8,
       "options": {
         "displayLabels": ["name", "percent"],
@@ -301,7 +301,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
       "id": 9,
       "options": {
         "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom" },
@@ -316,6 +316,71 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "id": 10,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Tokens Processed by Route & Kind",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (route, kind) (gateway_tokens_total)",
+          "legendFormat": "{{route}} ({{kind}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "id": 11,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Tokens & Requests by User",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "topk(10, sum by (user) (gateway_tokens_total))",
+          "legendFormat": "{{user}} (tokens)",
+          "refId": "A"
+        },
+        {
+          "expr": "topk(10, sum by (user) (gateway_requests_total))",
+          "legendFormat": "{{user}} (requests)",
+          "refId": "B"
+        }
+      ]
     }
   ],
   "refresh": "5s",
@@ -326,5 +391,5 @@
   "timezone": "browser",
   "title": "Cost-Aware LLM Gateway — Observability & Cost Ledger",
   "uid": "llm-gateway-main",
-  "version": 1
+  "version": 3
 }

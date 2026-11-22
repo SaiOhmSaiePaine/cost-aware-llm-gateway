@@ -130,3 +130,51 @@ async def test_failed_half_open_probe_reopens_circuit_in_router(clock: FakeClock
     assert b.state is BreakerState.HALF_OPEN
     await router.dispatch([ChatTurn(role="user", content="hi")], RouteTier.CLOUD_FRONTIER)
     assert b.state is BreakerState.OPEN
+
+
+@pytest.mark.anyio
+async def test_queued_cloud_requests_bypass_cloud_once_breaker_opens(clock: FakeClock) -> None:
+    import asyncio
+
+    from src.client.base import ChatTurn, LLMClient, LLMResult, UpstreamError
+    from src.config import Settings
+    from src.routing.classifier import RouteTier
+    from src.routing.router import ModelRouter, RouteTarget
+
+    cloud_calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowFailCloud(LLMClient):
+        name = "cloud"
+
+        async def complete(self, messages, *, max_tokens=None, temperature=None) -> LLMResult:
+            nonlocal cloud_calls
+            cloud_calls += 1
+            started.set()
+            await release.wait()
+            raise UpstreamError("cloud", "503 down")
+
+    class _OkLocal(LLMClient):
+        name = "local"
+
+        async def complete(self, messages, *, max_tokens=None, temperature=None) -> LLMResult:
+            return LLMResult(text="local fallback", model="local")
+
+    breaker = CircuitBreaker(failure_threshold=1, recovery_timeout_seconds=60, clock=clock)
+    settings = Settings(cloud_max_concurrent=1, local_max_concurrent=4, local_max_queue=4)
+    router = ModelRouter(_OkLocal(), _SlowFailCloud(), breaker, settings)
+
+    t1 = asyncio.create_task(router.dispatch([ChatTurn(role="user", content="q1")], RouteTier.CLOUD_FRONTIER))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    queued = [
+        asyncio.create_task(router.dispatch([ChatTurn(role="user", content=f"q{i}")], RouteTier.CLOUD_FRONTIER))
+        for i in (2, 3, 4)
+    ]
+    await asyncio.sleep(0)
+    release.set()
+
+    results = await asyncio.gather(t1, *queued)
+    assert cloud_calls == 1
+    assert results[0].route is RouteTarget.LOCAL_FAILOVER
+    assert all(r.route is RouteTarget.LOCAL_CIRCUIT_OPEN for r in results[1:])

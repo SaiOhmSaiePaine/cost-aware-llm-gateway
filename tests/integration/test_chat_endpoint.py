@@ -1,12 +1,14 @@
 """Integration tests for FastAPI endpoints (/v1/chat/completions, /health, /v1/admin/stats)."""
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api.dependencies import GatewayServices
+from src.api.dependencies import GatewayServices, TokenBucketLimiter
 from src.cache.embedder import OnnxEmbedder
 from src.cache.semantic_cache import SemanticCache
 from src.client.base import ChatTurn, LLMClient, LLMResult, UpstreamError
@@ -46,10 +48,11 @@ def _build_test_client(
     cached_docs: list[SimpleNamespace] | None = None,
     local_fail: bool = False,
     cloud_fail: bool = False,
+    settings: Settings | None = None,
 ) -> tuple[TestClient, GatewayServices]:
-    settings = Settings()
+    settings = settings or Settings(allow_outage_simulation=True)
     embedder = OnnxEmbedder(
-        "stub-onnx", 384, model=SimpleNamespace(embed=lambda texts: iter([np.ones(384, dtype=np.float32)]))
+        "stub-onnx", 384, model=SimpleNamespace(embed=lambda texts: (np.ones(384, dtype=np.float32) for _ in texts))
     )
 
     redis_mock = MagicMock()
@@ -75,6 +78,7 @@ def _build_test_client(
             settings=settings,
         ),
         stats=GatewayStats(),
+        limiter=TokenBucketLimiter(settings.user_rate_limit_rpm, settings.user_rate_limit_burst),
     )
     app = create_app()
     app.router.lifespan_context = None  # type: ignore[assignment]
@@ -124,8 +128,8 @@ def test_chat_completions_local_cloud_and_cache_hit() -> None:
     metrics_res = client.get("/metrics")
     assert metrics_res.status_code == 200
     assert "text/plain; version=0.0.4" in metrics_res.headers["content-type"]
-    assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="LOCAL"}' in metrics_res.text
-    assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="CLOUD"}' in metrics_res.text
+    assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="LOCAL",user="anonymous"}' in metrics_res.text
+    assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="CLOUD",user="anonymous"}' in metrics_res.text
     assert "gateway_request_latency_seconds_bucket" in metrics_res.text
 
 
@@ -137,15 +141,16 @@ def test_chat_completions_cache_hit_and_stream_rejected() -> None:
         answer="Tokyo",
         vector_distance="0.01",
     )
-    client, _ = _build_test_client(cached_docs=[doc])
+    client, services = _build_test_client(cached_docs=[doc])
 
     r_hit = client.post("/v1/chat/completions", json={"prompt": "What is the capital of Japan?"})
     assert r_hit.status_code == 200
     assert r_hit.headers["X-Gateway-Cache-Hit"] == "true"
     assert r_hit.json()["choices"][0]["message"]["content"] == "Tokyo"
     assert r_hit.json()["gateway_metadata"]["complexity_score"] is not None
+    assert services.stats.money_saved_usd > 0
     assert (
-        'gateway_requests_total{cache_hit="true",failover="false",route_target="REDIS_VECTOR_CACHE"}'
+        'gateway_requests_total{cache_hit="true",failover="false",route_target="REDIS_VECTOR_CACHE",user="anonymous"}'
         in client.get("/metrics").text
     )
 
@@ -196,7 +201,7 @@ async def test_all_upstreams_failed_returns_503() -> None:
     assert services.stats.total_requests == 1
     assert services.stats.upstream_errors == 1
     metrics_text = client.get("/metrics").text
-    assert 'gateway_requests_total{cache_hit="false",failover="true",route_target="UPSTREAM_ERROR"}' in metrics_text
+    assert 'gateway_requests_total{cache_hit="false",failover="true",route_target="UPSTREAM_ERROR",user="anonymous"}' in metrics_text
     assert "gateway_upstream_errors_total" in metrics_text
 
 
@@ -269,4 +274,210 @@ def test_guardrail_block_embedder_failure_circuit_open_and_degraded_health() -> 
     metrics_text = client.get("/metrics").text
     assert "gateway_guardrail_blocks_total" in metrics_text
     assert "gateway_circuit_breaker_state 2.0" in metrics_text
+
+
+def test_api_key_auth_and_per_user_cost_and_token_metrics() -> None:
+    settings = Settings(api_keys={"sk-alice": "alice", "sk-bob": "bob"}, admin_api_key="sk-admin")
+    client, _ = _build_test_client(settings=settings)
+
+    assert client.post("/v1/chat/completions", json={"prompt": "Hi"}).status_code == 401
+    assert (
+        client.post(
+            "/v1/chat/completions",
+            json={"prompt": "Hi"},
+            headers={"Authorization": "Bearer wrong-key"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/v1/chat/completions",
+            json={"prompt": "Hi"},
+            headers={"Authorization": "Bearer sk-admin"},
+        ).status_code
+        == 401
+    )
+
+    r_cloud = client.post(
+        "/v1/chat/completions",
+        json={"prompt": "Write a Python binary search function"},
+        headers={"Authorization": "Bearer sk-alice"},
+    )
+    assert r_cloud.status_code == 200
+    expected_cost = settings.cloud_token_cost(5, 7)
+    assert r_cloud.json()["gateway_metadata"]["cost_usd"] == expected_cost
+
+    r_local = client.post(
+        "/v1/chat/completions",
+        json={"prompt": "Hello!"},
+        headers={"X-API-Key": "sk-bob"},
+    )
+    assert r_local.status_code == 200
+
+    admin = {"Authorization": "Bearer sk-admin"}
+    stats = client.get("/v1/admin/stats", headers=admin).json()
+    assert stats["prompt_tokens"] == 10
+    assert stats["completion_tokens"] == 14
+    assert stats["total_cost_usd"] == expected_cost
+    assert stats["user_costs_usd"] == {"alice": expected_cost, "bob": 0.0}
+
+    metrics_text = client.get("/metrics", headers=admin).text
+    assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="CLOUD",user="alice"}' in metrics_text
+    assert 'gateway_tokens_total{kind="prompt",route="CLOUD",user="alice"}' in metrics_text
+    assert 'gateway_tokens_total{kind="completion",route="CLOUD",user="alice"}' in metrics_text
+
+
+def test_rate_limit_per_client_ip_when_open_and_per_user_with_keys() -> None:
+    # Auth off: identity is untrusted, so rotating X-User-Id must not mint fresh buckets
+    client, services = _build_test_client(settings=Settings(user_rate_limit_rpm=60, user_rate_limit_burst=2))
+    for name in ("alice", "bob"):
+        assert client.post("/v1/chat/completions", json={"prompt": "Hi"}, headers={"X-User-Id": name}).status_code == 200
+    spoofed = client.post("/v1/chat/completions", json={"prompt": "Hi"}, headers={"X-User-Id": "carol"})
+    assert spoofed.status_code == 429
+    assert services.stats.rate_limited_requests == 1
+    assert services.stats.total_requests == 3
+    metrics_text = client.get("/metrics").text
+    assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="RATE_LIMITED",user="anonymous"}' in metrics_text
+
+    # Auth on: each API key gets its own bucket
+    keys = Settings(user_rate_limit_rpm=60, user_rate_limit_burst=2, api_keys={"sk-a": "alice", "sk-b": "bob"})
+    client, _ = _build_test_client(settings=keys)
+    alice, bob = {"Authorization": "Bearer sk-a"}, {"Authorization": "Bearer sk-b"}
+    for _ in range(2):
+        assert client.post("/v1/chat/completions", json={"prompt": "Hi"}, headers=alice).status_code == 200
+    assert client.post("/v1/chat/completions", json={"prompt": "Hi"}, headers=alice).status_code == 429
+    assert client.post("/v1/chat/completions", json={"prompt": "Hi"}, headers=bob).status_code == 200
+
+    # Bucket map stays bounded under an active burst, refills on schedule, and evicts idle visitors
+    now = [100.0]
+    limiter = TokenBucketLimiter(60, 1, clock=lambda: now[0])
+    for i in range(65):
+        limiter.allow(f"ip-{i}")
+    assert "ip-64" not in limiter._buckets and len(limiter._buckets) == 65  # 64 tracked + shared "anonymous"
+    assert limiter.allow("ip-0") is False
+    now[0] += 1.0  # 60 RPM = 1 token/sec -> idle buckets refill to full
+    assert limiter.allow("ip-0") is True
+    assert limiter.allow("ip-64") is True
+    assert "ip-64" in limiter._buckets
+
+
+def test_admin_endpoints_require_key_and_cache_is_isolated_per_user() -> None:
+    doc = SimpleNamespace(
+        prompt="Summarize my private payroll note",
+        system_prompt="",
+        route="LOCAL",
+        user="alice",
+        answer="alice's secret summary",
+        vector_distance="0.01",
+    )
+    settings = Settings(api_keys={"sk-a": "alice", "sk-b": "bob"}, admin_api_key="sk-admin")
+    client, _ = _build_test_client(cached_docs=[doc], settings=settings)
+    alice, bob, admin = (
+        {"Authorization": "Bearer sk-a"},
+        {"Authorization": "Bearer sk-b"},
+        {"Authorization": "Bearer sk-admin"},
+    )
+
+    assert client.get("/v1/admin/stats").status_code == 401
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/v1/admin/stats", headers=alice).status_code == 401
+    assert client.get("/metrics", headers=alice).status_code == 401
+    assert client.get("/health").status_code == 200  # liveness stays open for Docker healthcheck
+    assert client.get("/v1/admin/stats", headers=admin).status_code == 200
+    assert client.get("/metrics", headers=admin).status_code == 200
+
+    # Without ADMIN_API_KEY, tenant keys still cannot access admin endpoints once API_KEYS is set
+    no_admin_client, _ = _build_test_client(settings=Settings(api_keys={"sk-a": "alice"}))
+    assert no_admin_client.get("/v1/admin/stats", headers=alice).status_code == 403
+    assert no_admin_client.get("/metrics", headers=alice).status_code == 403
+
+    body = {"prompt": "Summarize my private payroll note"}
+    r_bob = client.post("/v1/chat/completions", json=body, headers=bob)
+    assert r_bob.headers["X-Gateway-Cache-Hit"] == "false"
+    assert "alice" not in r_bob.text  # neither her answer nor her prompt via matched_prompt
+    assert r_bob.json()["gateway_metadata"].get("matched_prompt") is None
+
+    r_alice = client.post("/v1/chat/completions", json=body, headers=alice)
+    assert r_alice.headers["X-Gateway-Cache-Hit"] == "true"
+    assert r_alice.json()["choices"][0]["message"]["content"] == "alice's secret summary"
+
+
+def test_simulate_cloud_outage_ignored_unless_enabled() -> None:
+    client, _ = _build_test_client(settings=Settings())
+    r = client.post(
+        "/v1/chat/completions",
+        json={"prompt": "Write a Python binary search function", "simulate_cloud_outage": True},
+    )
+    assert r.status_code == 200
+    assert r.headers["X-Gateway-Route"] == "CLOUD"
+
+
+@pytest.mark.anyio
+async def test_local_concurrency_limit_returns_429_when_queue_full() -> None:
+    settings = Settings(local_max_concurrent=1, local_max_queue=1)
+    client, services = _build_test_client(settings=settings)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingLocal(LLMClient):
+        name = "llama3.2:1b"
+
+        async def complete(self, messages, *, max_tokens=None, temperature=None) -> LLMResult:
+            entered.set()
+            await release.wait()
+            return LLMResult(text="done", model=self.name, prompt_tokens=2, completion_tokens=3)
+
+    services.router._local = _BlockingLocal()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client.app),  # type: ignore[arg-type]
+        base_url="http://test",
+    ) as ac:
+        t1 = asyncio.create_task(ac.post("/v1/chat/completions", json={"prompt": "Hi 1", "model": "local"}))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        t2 = asyncio.create_task(ac.post("/v1/chat/completions", json={"prompt": "Hi 2", "model": "local"}))
+        # Let t2 reach the semaphore and occupy the 1 queue slot
+        while services.router._local_in_flight < 2:
+            await asyncio.sleep(0)
+
+        r3 = await ac.post("/v1/chat/completions", json={"prompt": "Hi 3", "model": "local"})
+        assert r3.status_code == 429
+        assert r3.json()["error"]["type"] == "local_overloaded"
+
+        release.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert services.stats.rate_limited_requests == 1
+        assert 'route_target="LOCAL_OVERLOADED"' in (await ac.get("/metrics")).text
+
+
+@pytest.mark.anyio
+async def test_load_runner_50_concurrent_mixed_prompts() -> None:
+    from tests.load_test import run_load
+
+    api_keys = {f"sk-user-{i}": f"user-{i}" for i in range(50)}
+    settings = Settings(local_max_concurrent=10, local_max_queue=50, api_keys=api_keys)
+    client, services = _build_test_client(settings=settings)
+
+    stats = await run_load(
+        concurrency=50,
+        total=50,
+        transport=httpx.ASGITransport(app=client.app),  # type: ignore[arg-type]
+        api_keys=api_keys,
+    )
+    assert "HTTP_401" not in stats
+    assert "HTTP_429" not in stats
+    assert stats["ALL"]["count"] == 50
+    assert stats["LOCAL"]["count"] == 42
+    assert stats["CLOUD"]["count"] == 8
+    assert len(services.stats.user_costs_usd) == 20  # user-0..5 cache owners + 14 miss users
+    assert services.redis.ft.return_value.search.await_count > 0
+    assert stats["ALL"]["rps"] > 0
+    for route, metrics in stats.items():
+        if route != "ALL":
+            assert metrics["p50_ms"] >= 0
+            assert metrics["p95_ms"] >= metrics["p50_ms"]
+
+
 

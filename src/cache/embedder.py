@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from typing import Any
 
@@ -19,6 +20,7 @@ from src.routing.classifier import (
 logger = logging.getLogger(__name__)
 _LRU_MAXSIZE = 1024
 _MAX_EMBED_CHARS = 2000
+_MAX_BATCH_SIZE = 8
 
 
 def _normalize_key(text: str) -> str:
@@ -49,6 +51,9 @@ class OnnxEmbedder:
         self._cache_lock = threading.Lock()
         # OrderedDict (not lru_cache) so aembed can serve hits on the event loop without asyncio.to_thread
         self._cache: OrderedDict[str, bytes] = OrderedDict()
+        self._last_used_at: float = time.monotonic()
+        self._pending: dict[str, asyncio.Future[bytes]] = {}
+        self._flush_task: asyncio.Task[None] | None = None
 
     def _get_cached(self, key: str) -> bytes | None:
         with self._cache_lock:
@@ -56,34 +61,121 @@ class OnnxEmbedder:
                 self._cache.move_to_end(key)
             return vec
 
+    def _put_cached(self, items: dict[str, bytes]) -> None:
+        with self._cache_lock:
+            for key, vec in items.items():
+                self._cache[key] = vec
+                self._cache.move_to_end(key)
+                if len(self._cache) > _LRU_MAXSIZE:
+                    self._cache.popitem(last=False)
+
+    def embed_batch(self, keys: list[str]) -> list[bytes]:
+        """Synchronously embed pre-normalized keys in one batched ONNX pass."""
+        results: dict[str, bytes] = {}
+        for k in keys:
+            if (hit := self._get_cached(k)) is not None:
+                results[k] = hit
+
+        uncached = list(dict.fromkeys(k for k in keys if k not in results))
+        if uncached:
+            with self._lock:
+                still_missing: list[str] = []
+                for k in uncached:
+                    if (hit := self._get_cached(k)) is not None:
+                        results[k] = hit
+                    else:
+                        still_missing.append(k)
+                if still_missing:
+                    if self._model is None:
+                        raise RuntimeError("ONNX embedding model is unavailable")
+                    raw_vecs = list(self._model.embed(still_missing))
+                    self._last_used_at = time.monotonic()
+                    new_entries: dict[str, bytes] = {}
+                    for k, raw in zip(still_missing, raw_vecs, strict=True):
+                        vector = np.asarray(raw, dtype=np.float32)
+                        if vector.shape[0] != self._expected_dim:
+                            raise ValueError(f"Embedding dim {vector.shape[0]} != expected {self._expected_dim}")
+                        vec = vector.tobytes()
+                        results[k] = vec
+                        new_entries[k] = vec
+                    self._put_cached(new_entries)
+        return [results[k] for k in keys]
+
     def embed(self, text: str) -> bytes:
-        """Synchronously embed one string (<0.05ms on LRU hit, ~1-3ms on cold ONNX inference)."""
+        """Synchronously embed one string (<0.05ms on LRU hit, ~1.5ms warm ONNX inference)."""
         # all-MiniLM-L6-v2 truncates at 256 tokens (~1k chars); slicing [:2000] avoids storing/tokenizing 100k chars
         key = _normalize_key(text)[:_MAX_EMBED_CHARS]
-        with self._lock:
-            if (hit := self._get_cached(key)) is not None:
-                return hit
-            if self._model is None:
-                raise RuntimeError("ONNX embedding model is unavailable")
-            vector: np.ndarray = next(iter(self._model.embed([key]))).astype(np.float32)
-            if vector.shape[0] != self._expected_dim:
-                raise ValueError(f"Embedding dim {vector.shape[0]} != expected {self._expected_dim}")
-            vec = vector.tobytes()
-        with self._cache_lock:
-            self._cache[key] = vec
-            self._cache.move_to_end(key)
-            if len(self._cache) > _LRU_MAXSIZE:
-                self._cache.popitem(last=False)
-        return vec
+        if (hit := self._get_cached(key)) is not None:
+            return hit
+        return self.embed_batch([key])[0]
+
+    def _on_flush_done(self, task: asyncio.Task[None]) -> None:
+        # Runs even if the task is cancelled before its coroutine enters try/finally.
+        if self._flush_task is task:
+            self._flush_task = None
+        if task.cancelled() or task.exception() is not None:
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.cancel()
+            self._pending.clear()
+
+    async def _flush_batch(self) -> None:
+        batch: dict[str, asyncio.Future[bytes]] = {}
+        try:
+            await asyncio.sleep(0)
+            while self._pending:
+                keys = list(self._pending.keys())[:_MAX_BATCH_SIZE]
+                batch = {k: self._pending.pop(k) for k in keys}
+                try:
+                    vectors = await asyncio.to_thread(self.embed_batch, keys)
+                except Exception as exc:
+                    for fut in batch.values():
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    batch = {}
+                    continue
+                for fut, vec in zip(batch.values(), vectors, strict=True):
+                    if not fut.done():
+                        fut.set_result(vec)
+                batch = {}
+        except BaseException:
+            for fut in (*batch.values(), *self._pending.values()):
+                if not fut.done():
+                    fut.cancel()
+            self._pending.clear()
+            raise
 
     async def aembed(self, text: str) -> bytes:
-        """Return immediately from memory on LRU hit; offload cold ONNX inference to a worker thread."""
+        """Return immediately from memory on LRU hit; micro-batch concurrent ONNX misses off the loop."""
         key = _normalize_key(text)[:_MAX_EMBED_CHARS]
         if (hit := self._get_cached(key)) is not None:
             return hit
         if self._model is None:
             raise RuntimeError("ONNX embedding model is unavailable")
-        return await asyncio.to_thread(self.embed, key)
+        fut = self._pending.get(key)
+        if fut is None or fut.done():
+            fut = asyncio.get_running_loop().create_future()
+            self._pending[key] = fut
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = asyncio.create_task(self._flush_batch())
+            self._flush_task.add_done_callback(self._on_flush_done)
+        return await asyncio.shield(fut)
+
+    def _touch_model(self) -> None:
+        if self._model is None:
+            return
+        with self._lock:
+            next(iter(self._model.embed(["ok"])))
+
+    async def keep_alive(self, max_idle_seconds: float = 60.0) -> None:
+        """Keep ONNX pages and worker thread hot when idle so the next cold prompt avoids paging."""
+        if self._model is None or (time.monotonic() - self._last_used_at) < max_idle_seconds:
+            return
+        self._last_used_at = time.monotonic()
+        try:
+            await asyncio.to_thread(self._touch_model)
+        except Exception as exc:
+            logger.warning("embedder_keep_alive_failed", extra={"error": str(exc)})
 
     def warmup(self) -> SemanticCentroids | None:
         """Warm ONNX Runtime in 2 batched calls and return Complex/Simple semantic prototype centroids."""
@@ -99,6 +191,7 @@ class OnnxEmbedder:
                     np.asarray(v, dtype=np.float32).tobytes()
                     for v in self._model.embed(list(SIMPLE_PROTOTYPES))
                 ]
+            self._last_used_at = time.monotonic()
             centroids = build_semantic_centroids(complex_vecs, simple_vecs)
             logger.info("embedder_ready", extra={"model": self._model_name, "dim": self._expected_dim})
             return centroids

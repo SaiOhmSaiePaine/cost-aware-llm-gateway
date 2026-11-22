@@ -33,7 +33,7 @@ flowchart LR
 4. **OpenAI SDK Parity & Production Observability (`src/api/` & `src/telemetry/`):**
    * Drop-in replacement for the official `openai` Python SDK (`base_url="http://localhost:8000/v1"`).
    * Enriches every response with `gateway_metadata` and trace headers (`X-Gateway-Route`, `X-Gateway-Latency-Ms`, `X-Gateway-Cache-Hit`).
-   * Exposes low-cardinality Prometheus metrics at `GET /metrics` and ships with a pre-provisioned 8-panel **Grafana Executive FinOps & SRE Dashboard** (`http://localhost:3000`).
+   * Exposes low-cardinality Prometheus metrics at `GET /metrics` and ships with a pre-provisioned 11-panel **Grafana Executive FinOps & SRE Dashboard** (`http://localhost:3000`).
 
 ---
 
@@ -43,7 +43,7 @@ flowchart LR
 ├── .env.example                 # Environment configuration template (no secrets)
 ├── Dockerfile                   # Multi-stage build with pre-warmed offline ONNX model
 ├── docker-compose.yml           # 4-service stack: Redis Stack, Gateway, Prometheus, Grafana
-├── Makefile                     # One-command stack lifecycle (make up / down / dev / test)
+├── Makefile                     # One-command stack lifecycle (make up / down / dev / test / load)
 ├── pyproject.toml               # Project metadata, dependencies, pytest & ruff config
 ├── requirements.txt             # Pinned Python dependencies
 ├── test_openai_sdk.py           # Official OpenAI SDK verification script
@@ -51,7 +51,7 @@ flowchart LR
 │   ├── prometheus.yml           # 5s Prometheus scrape config for gateway:8000/metrics
 │   ├── grafana_datasources.yml  # Auto-provisioned Prometheus datasource
 │   ├── grafana_dashboards.yml   # Dashboard provider configuration
-│   └── grafana_dashboard.json   # 8-panel FinOps & SRE Grafana dashboard
+│   └── grafana_dashboard.json   # 11-panel FinOps & SRE Grafana dashboard
 ├── src/
 │   ├── main.py                  # FastAPI lifespan manager, CORS, exception handlers
 │   ├── config.py                # Validated Pydantic BaseSettings loaded from .env
@@ -78,6 +78,7 @@ flowchart LR
 │       ├── metrics.py           # Prometheus counters, histograms, and gauges
 │       └── stats.py             # Unified in-process & Prometheus telemetry recorder
 └── tests/
+    ├── load_test.py             # 50-user concurrent production load generator (`make load`)
     ├── integration/
     │   └── test_chat_endpoint.py
     └── unit/
@@ -115,7 +116,7 @@ flowchart LR
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -e ".[dev]"
 
 make dev
 ```
@@ -123,5 +124,6 @@ make dev
 ### Run Tests
 ```bash
 make test
+make load
 python test_openai_sdk.py
 ```

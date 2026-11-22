@@ -1,4 +1,5 @@
 """Async semantic cache: KNN lookup with guardrails, and fire-and-forget TTL writes."""
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -33,27 +34,35 @@ def _to_str(value: str | bytes) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else value
 
 
+def _user_tag(user: str) -> str:
+    # Fixed hex tag avoids RediSearch punctuation escaping and works for open-mode "".
+    return hashlib.sha256(user.encode("utf-8")).hexdigest()[:16]
+
+
 class SemanticCache:
     """Redis Stack HNSW-backed semantic cache. Never raises on Redis failure."""
 
     def __init__(self, client: Redis, settings: Settings) -> None:
         self._client = client
         self._settings = settings
-        self._query = (
-            Query("*=>[KNN 10 @vector $vec AS vector_distance]")
+
+    @staticmethod
+    def _build_query(user: str) -> Query:
+        return (
+            Query(f"(@user_tag:{{{_user_tag(user)}}})=>[KNN 10 @vector $vec AS vector_distance]")
             .sort_by("vector_distance")
-            .return_fields("prompt", "system_prompt", "route", "answer", "vector_distance")
+            .return_fields("prompt", "system_prompt", "route", "user", "answer", "vector_distance")
             .paging(0, 10)
             .dialect(2)
         )
 
     async def lookup(
-        self, prompt: str, vector: bytes, system_prompt: str = "", route: str = ""
+        self, prompt: str, vector: bytes, system_prompt: str = "", route: str = "", user: str = ""
     ) -> CacheLookupResult:
-        """Inspect up to 10 nearest neighbors; return the first passing similarity, system/route isolation, and guardrails."""
+        """Inspect up to 10 nearest neighbors; return the first passing similarity, system/route/user isolation, and guardrails."""
         try:
             results = await self._client.ft(self._settings.cache_index_name).search(
-                self._query, query_params={"vec": vector}
+                self._build_query(user), query_params={"vec": vector}
             )
         except ResponseError as exc:
             if "no such index" in str(exc).lower():
@@ -83,6 +92,10 @@ class SemanticCache:
             if route and cached_route != route:
                 continue
 
+            # Exact match, never skipped: "" is the shared open-mode cache, so tenants never see each other's entries.
+            if _to_str(getattr(doc, "user", "") or "") != user:
+                continue
+
             raw_prompt, raw_answer = getattr(doc, "prompt", None), getattr(doc, "answer", None)
             if raw_prompt is None or raw_answer is None:
                 continue
@@ -105,7 +118,7 @@ class SemanticCache:
         return _MISS
 
     async def store(
-        self, prompt: str, answer: str, vector: bytes, system_prompt: str = "", route: str = ""
+        self, prompt: str, answer: str, vector: bytes, system_prompt: str = "", route: str = "", user: str = ""
     ) -> None:
         """Write an entry with TTL in one round-trip. Intended to run as a background task."""
         key = f"{self._settings.cache_key_prefix}{uuid.uuid4()}"
@@ -117,6 +130,8 @@ class SemanticCache:
                         "prompt": prompt,
                         "system_prompt": _normalize_key(system_prompt),
                         "route": route,
+                        "user": user,
+                        "user_tag": _user_tag(user),
                         "answer": answer,
                         "vector": vector,
                     },

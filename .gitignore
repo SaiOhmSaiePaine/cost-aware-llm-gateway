@@ -21,6 +21,7 @@ build/
 .env
 .env.*
 !.env.example
+config/prometheus_token
 
 # Editor & OS files
 .vscode/

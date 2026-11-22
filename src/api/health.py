@@ -5,12 +5,13 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
 from redis.exceptions import RedisError
 
-from src.api.dependencies import GatewayServices, get_services
+from src.api.dependencies import GatewayServices, authenticate_admin, get_services
 from src.telemetry.metrics import render_metrics, set_breaker_state
 from src.telemetry.stats import GatewayStats
 
 router = APIRouter(tags=["ops"])
 ServicesDep = Annotated[GatewayServices, Depends(get_services)]
+AdminAuthDep = Annotated[None, Depends(authenticate_admin)]
 
 
 class HealthResponse(BaseModel):
@@ -27,6 +28,7 @@ class AdminStatsResponse(GatewayStats):
 @router.get("/health", response_model=HealthResponse)
 async def health(services: ServicesDep) -> HealthResponse:
     """Liveness is implied by any response; 'degraded' means the cache is being bypassed."""
+    await services.embedder.keep_alive()
     try:
         redis_ok = bool(await services.redis.ping())
     except (RedisError, OSError):
@@ -39,7 +41,7 @@ async def health(services: ServicesDep) -> HealthResponse:
 
 
 @router.get("/v1/admin/stats", response_model=AdminStatsResponse)
-async def admin_stats(services: ServicesDep) -> AdminStatsResponse:
+async def admin_stats(services: ServicesDep, _: AdminAuthDep) -> AdminStatsResponse:
     breaker = services.router.breaker
     return AdminStatsResponse(
         **services.stats.model_dump(),
@@ -49,7 +51,7 @@ async def admin_stats(services: ServicesDep) -> AdminStatsResponse:
 
 
 @router.get("/metrics")
-async def metrics(services: ServicesDep) -> Response:
+async def metrics(services: ServicesDep, _: AdminAuthDep) -> Response:
     """Expose Prometheus text-format metrics for scraping."""
     set_breaker_state(services.router.breaker.state)
     payload, content_type = render_metrics()

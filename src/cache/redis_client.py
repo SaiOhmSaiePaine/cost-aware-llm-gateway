@@ -2,7 +2,7 @@
 import logging
 
 from redis.asyncio import Redis
-from redis.commands.search.field import TextField, VectorField
+from redis.commands.search.field import TagField, TextField, VectorField
 from redis.commands.search.index_definition import IndexDefinition, IndexType
 from redis.exceptions import RedisError, ResponseError
 
@@ -25,9 +25,17 @@ async def ensure_vector_index(client: Redis, settings: Settings) -> bool:
     """Create the HNSW index if missing. Returns False (never raises) if Redis is unavailable."""
     search = client.ft(settings.cache_index_name)
     try:
-        await search.info()
-        logger.info("redis_index_exists", extra={"index": settings.cache_index_name})
-        return True
+        info = await search.info()
+        attrs = info.get("attributes") if isinstance(info, dict) and "attributes" in info else (
+            info.get(b"attributes") if isinstance(info, dict) else None
+        )
+        if attrs is None or any(
+            b"user_tag" in a or "user_tag" in a for a in attrs if isinstance(a, (list, tuple, dict))
+        ):
+            logger.info("redis_index_exists", extra={"index": settings.cache_index_name})
+            return True
+        logger.info("redis_index_recreating_for_user_tag", extra={"index": settings.cache_index_name})
+        await search.dropindex(delete_documents=False)
     except ResponseError:
         pass  # Index does not exist yet -> create it below.
     except (RedisError, OSError) as exc:
@@ -38,6 +46,7 @@ async def ensure_vector_index(client: Redis, settings: Settings) -> bool:
         TextField("prompt"),
         TextField("system_prompt"),
         TextField("route"),
+        TagField("user_tag"),
         TextField("answer"),
         VectorField(
             "vector",
