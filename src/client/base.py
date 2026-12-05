@@ -30,9 +30,10 @@ class LLMResult:
 class UpstreamError(Exception):
     """Raised when an upstream model call fails (timeout, HTTP error, bad payload)."""
 
-    def __init__(self, provider: str, message: str) -> None:
+    def __init__(self, provider: str, message: str, *, failover_attempted: bool = False) -> None:
         super().__init__(f"[{provider}] {message}")
         self.provider = provider
+        self.failover_attempted = failover_attempted
 
 
 class LLMClient(ABC):

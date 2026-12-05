@@ -3,7 +3,7 @@ import logging
 import time
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
 from src.api.dependencies import GatewayServices, authenticate_and_rate_limit, get_services
 from src.api.schemas import (
@@ -52,6 +52,7 @@ async def _embed_safe(services: GatewayServices, prompt: str) -> tuple[bytes | N
 )
 async def chat_completions(
     body: ChatCompletionRequest,
+    request: Request,
     response: Response,
     background_tasks: BackgroundTasks,
     services: ServicesDep,
@@ -62,6 +63,7 @@ async def chat_completions(
         raise HTTPException(status_code=400, detail="stream=true is not supported yet.")
 
     start = time.perf_counter()
+    request.state.start_time = start
     stats, settings, breaker = services.stats, services.settings, services.router.breaker
     simulate_outage = body.simulate_cloud_outage and settings.allow_outage_simulation
     cache_owner = user if settings.api_keys else ""  # per-tenant cache with keys; shared cache when auth is off
@@ -99,8 +101,18 @@ async def chat_completions(
         est_prompt = max(1, len(prompt) // 4)
         est_completion = max(1, len(lookup.answer) // 4)
         saved_usd = settings.cloud_token_cost(est_prompt, est_completion)
+        similarity_score = round(lookup.similarity or 0.0, 3)
         stats.record_cache_hit(
-            RouteTarget.CACHE, latency_ms, saved_usd, breaker.state, user=user
+            RouteTarget.CACHE,
+            latency_ms,
+            saved_usd,
+            breaker.state,
+            user=user,
+            model=RouteTarget.CACHE,
+            onnx_embed_ms=embed_ms,
+            complexity_score=complexity.score,
+            complexity_breakdown=complexity.breakdown,
+            similarity_score=similarity_score,
         )
         logger.info(
             "chat_completion",
@@ -118,7 +130,7 @@ async def chat_completions(
                 circuit_breaker_state=breaker.state,
                 onnx_embed_ms=embed_ms,
                 matched_prompt=lookup.matched_prompt,
-                similarity_score=round(lookup.similarity or 0.0, 3),
+                similarity_score=similarity_score,
                 complexity_score=complexity.score,
                 complexity_breakdown=complexity.breakdown,
             ),
@@ -147,6 +159,8 @@ async def chat_completions(
     latency_ms = _elapsed_ms(start)
     p_tok, c_tok = dispatch.result.prompt_tokens, dispatch.result.completion_tokens
     cloud_baseline = settings.cloud_token_cost(p_tok, c_tok)
+    guardrail_blocked = bool(lookup is not None and lookup.guardrail_blocked)
+    similarity_score = round(lookup.similarity, 3) if lookup is not None and lookup.similarity is not None else None
     stats.record_dispatch(
         dispatch.route,
         latency_ms,
@@ -157,6 +171,12 @@ async def chat_completions(
         completion_tokens=c_tok,
         cost_usd=dispatch.cost_usd,
         user=user,
+        model=dispatch.result.model,
+        onnx_embed_ms=embed_ms,
+        complexity_score=complexity.score,
+        complexity_breakdown=complexity.breakdown,
+        similarity_score=similarity_score,
+        guardrail_blocked=guardrail_blocked,
     )
     logger.info(
         "chat_completion",
@@ -183,11 +203,11 @@ async def chat_completions(
             cost_usd=dispatch.cost_usd,
             cache_hit=False,
             failover_triggered=dispatch.failover_triggered,
-            guardrail_blocked=True if lookup is not None and lookup.guardrail_blocked else None,
+            guardrail_blocked=True if guardrail_blocked else None,
             circuit_breaker_state=breaker.state,
             onnx_embed_ms=embed_ms,
-            matched_prompt=lookup.matched_prompt if lookup is not None and lookup.guardrail_blocked else None,
-            similarity_score=round(lookup.similarity, 3) if lookup is not None and lookup.similarity else None,
+            matched_prompt=lookup.matched_prompt if guardrail_blocked else None,
+            similarity_score=similarity_score,
             complexity_score=complexity.score,
             complexity_breakdown=complexity.breakdown,
         ),

@@ -4,6 +4,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 from src.client.base import ChatTurn, LLMClient, LLMResult, UpstreamError
 from src.config import Settings
@@ -62,10 +63,15 @@ class ModelRouter:
         self._local_sem = asyncio.Semaphore(settings.local_max_concurrent)
         self._cloud_sem = asyncio.Semaphore(settings.cloud_max_concurrent)
         self._local_in_flight = 0
+        self._fast_tier_status: Literal["unknown", "up", "down"] = "unknown"
 
     @property
     def breaker(self) -> CircuitBreaker:
         return self._breaker
+
+    @property
+    def fast_tier_status(self) -> Literal["unknown", "up", "down"]:
+        return self._fast_tier_status
 
     def set_centroids(self, centroids: SemanticCentroids | None) -> None:
         self._centroids = centroids
@@ -136,8 +142,13 @@ class ModelRouter:
         try:
             async with self._local_sem:
                 result = await self._local.complete(messages, max_tokens=max_tokens, temperature=temperature)
+        except UpstreamError as exc:
+            self._fast_tier_status = "down"
+            exc.failover_attempted = route is not RouteTarget.LOCAL
+            raise
         finally:
             self._local_in_flight -= 1
+        self._fast_tier_status = "up"
         cost_usd = self._settings.local_token_cost(result.prompt_tokens, result.completion_tokens)
         return DispatchResult(result=result, route=route, cost_usd=cost_usd)
 

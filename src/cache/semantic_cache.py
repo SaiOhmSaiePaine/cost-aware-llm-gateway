@@ -1,7 +1,6 @@
 """Async semantic cache: KNN lookup with guardrails, and fire-and-forget TTL writes."""
 import hashlib
 import logging
-import uuid
 from dataclasses import dataclass
 
 from redis.asyncio import Redis
@@ -37,6 +36,12 @@ def _to_str(value: str | bytes) -> str:
 def _user_tag(user: str) -> str:
     # Fixed hex tag avoids RediSearch punctuation escaping and works for open-mode "".
     return hashlib.sha256(user.encode("utf-8")).hexdigest()[:16]
+
+
+def _cache_key(prefix: str, user: str, route: str, system_prompt: str, prompt: str) -> str:
+    # Deterministic key makes concurrent cold-cache writes idempotent instead of filling KNN slots with duplicates.
+    raw = "\x00".join((user, route, _normalize_key(system_prompt), _normalize_key(prompt)))
+    return f"{prefix}{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]}"
 
 
 class SemanticCache:
@@ -121,7 +126,7 @@ class SemanticCache:
         self, prompt: str, answer: str, vector: bytes, system_prompt: str = "", route: str = "", user: str = ""
     ) -> None:
         """Write an entry with TTL in one round-trip. Intended to run as a background task."""
-        key = f"{self._settings.cache_key_prefix}{uuid.uuid4()}"
+        key = _cache_key(self._settings.cache_key_prefix, user, route, system_prompt, prompt)
         try:
             async with self._client.pipeline(transaction=False) as pipe:
                 pipe.hset(

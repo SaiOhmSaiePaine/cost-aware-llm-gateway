@@ -13,6 +13,13 @@ def test_unified_stats_and_prometheus_exposition() -> None:
     stats.record_guardrail_block()
     stats.record_cache_hit(RouteTarget.CACHE, latency_ms=2.4, saved_usd=0.005, breaker_state="CLOSED")
     stats.record_dispatch(
+        RouteTarget.LOCAL,
+        latency_ms=18.0,
+        saved_usd=0.005,
+        breaker_state="CLOSED",
+        user="alice",
+    )
+    stats.record_dispatch(
         RouteTarget.LOCAL_FAILOVER,
         latency_ms=42.0,
         saved_usd=0.005,
@@ -35,10 +42,10 @@ def test_unified_stats_and_prometheus_exposition() -> None:
     )
     stats.record_upstream_error(breaker_state="HALF_OPEN")
 
-    assert stats.total_requests == 4
+    assert stats.total_requests == 5
     assert stats.cache_hits == 1
     assert stats.guardrail_blocks == 1
-    assert stats.local_routed_calls == 1
+    assert stats.local_routed_calls == 2
     assert stats.cloud_routed_calls == 1
     assert stats.failover_saves == 1
     assert stats.upstream_errors == 1
@@ -46,7 +53,9 @@ def test_unified_stats_and_prometheus_exposition() -> None:
     assert stats.completion_tokens == 220
     assert stats.total_cost_usd == 0.00035
     assert stats.user_costs_usd == {"alice": 0.00035}
-    assert stats.money_saved_usd == 0.01
+    assert stats.money_saved_usd == 0.015
+    assert stats.avg_latency_ms_by_tier == {"CACHE": 2.4, "LOCAL": 18.0, "FAILOVER": 42.0, "CLOUD": 120.0}
+    assert "_latency_totals" not in stats.model_dump()
 
     payload, content_type = render_metrics()
     text = payload.decode("utf-8")
@@ -83,3 +92,22 @@ def test_token_cost_calculation_with_zero_token_fallback() -> None:
     assert s.cloud_token_cost(1000, 2000) == round(
         s.cloud_input_cost_per_1k_tokens_usd + 2 * s.cloud_output_cost_per_1k_tokens_usd, 6
     )
+
+
+def test_recent_ring_buffer_bounded_to_30_newest_first() -> None:
+    stats = GatewayStats()
+    for i in range(35):
+        stats.record_dispatch(
+            RouteTarget.LOCAL,
+            latency_ms=float(i),
+            saved_usd=0.001,
+            breaker_state="CLOSED",
+            model=f"model-{i}",
+            complexity_score=0.1,
+        )
+
+    recent = stats.recent_requests()
+    assert len(recent) == 30
+    assert recent[0].model == "model-34"
+    assert recent[-1].model == "model-5"
+    assert "_recent" not in stats.model_dump()

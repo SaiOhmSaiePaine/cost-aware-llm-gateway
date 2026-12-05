@@ -195,6 +195,8 @@ def test_chat_completions_cache_hit_and_stream_rejected() -> None:
 @pytest.mark.anyio
 async def test_all_upstreams_failed_returns_503() -> None:
     client, services = _build_test_client(local_fail=True, cloud_fail=True)
+    assert client.get("/v1/admin/stats").json()["fast_tier_status"] == "unknown"
+
     r_503 = client.post("/v1/chat/completions", json={"prompt": "Write a Python binary search function"})
     assert r_503.status_code == 503
     assert r_503.json()["error"]["type"] == "upstream_unavailable"
@@ -203,6 +205,18 @@ async def test_all_upstreams_failed_returns_503() -> None:
     metrics_text = client.get("/metrics").text
     assert 'gateway_requests_total{cache_hit="false",failover="true",route_target="UPSTREAM_ERROR",user="anonymous"}' in metrics_text
     assert "gateway_upstream_errors_total" in metrics_text
+
+    # Direct local failure (no cloud failover) must record failover_triggered=False and real latency
+    r_local_503 = client.post("/v1/chat/completions", json={"prompt": "Hello!"})
+    assert r_local_503.status_code == 503
+    recent = client.get("/v1/admin/recent").json()
+    assert recent[0]["status_code"] == 503
+    assert recent[0]["failover_triggered"] is False
+    assert recent[0]["latency_ms"] > 0.0
+    assert recent[0]["circuit_breaker_state"] == "CLOSED"
+    assert recent[1]["status_code"] == 503
+    assert recent[1]["failover_triggered"] is True
+    assert client.get("/v1/admin/stats").json()["fast_tier_status"] == "down"
 
 
 def test_truncated_length_response_not_cached_and_multi_turn_code_routes_cloud() -> None:
@@ -336,6 +350,9 @@ def test_rate_limit_per_client_ip_when_open_and_per_user_with_keys() -> None:
     assert spoofed.status_code == 429
     assert services.stats.rate_limited_requests == 1
     assert services.stats.total_requests == 3
+    recent = client.get("/v1/admin/recent").json()
+    assert recent[0]["status_code"] == 429
+    assert recent[0]["route"] == "RATE_LIMITED"
     metrics_text = client.get("/metrics").text
     assert 'gateway_requests_total{cache_hit="false",failover="false",route_target="RATE_LIMITED",user="anonymous"}' in metrics_text
 
@@ -379,16 +396,20 @@ def test_admin_endpoints_require_key_and_cache_is_isolated_per_user() -> None:
     )
 
     assert client.get("/v1/admin/stats").status_code == 401
+    assert client.get("/v1/admin/recent").status_code == 401
     assert client.get("/metrics").status_code == 401
     assert client.get("/v1/admin/stats", headers=alice).status_code == 401
+    assert client.get("/v1/admin/recent", headers=alice).status_code == 401
     assert client.get("/metrics", headers=alice).status_code == 401
     assert client.get("/health").status_code == 200  # liveness stays open for Docker healthcheck
     assert client.get("/v1/admin/stats", headers=admin).status_code == 200
+    assert client.get("/v1/admin/recent", headers=admin).status_code == 200
     assert client.get("/metrics", headers=admin).status_code == 200
 
     # Without ADMIN_API_KEY, tenant keys still cannot access admin endpoints once API_KEYS is set
     no_admin_client, _ = _build_test_client(settings=Settings(api_keys={"sk-a": "alice"}))
     assert no_admin_client.get("/v1/admin/stats", headers=alice).status_code == 403
+    assert no_admin_client.get("/v1/admin/recent", headers=alice).status_code == 403
     assert no_admin_client.get("/metrics", headers=alice).status_code == 403
 
     body = {"prompt": "Summarize my private payroll note"}
@@ -400,6 +421,72 @@ def test_admin_endpoints_require_key_and_cache_is_isolated_per_user() -> None:
     r_alice = client.post("/v1/chat/completions", json=body, headers=alice)
     assert r_alice.headers["X-Gateway-Cache-Hit"] == "true"
     assert r_alice.json()["choices"][0]["message"]["content"] == "alice's secret summary"
+
+
+def test_admin_recent_returns_bounded_live_traces() -> None:
+    doc = SimpleNamespace(
+        prompt="What is the capital of Japan?",
+        system_prompt="",
+        route="LOCAL",
+        answer="Tokyo",
+        vector_distance="0.01",
+    )
+    client, _ = _build_test_client(
+        cached_docs=[doc],
+        settings=Settings(allow_outage_simulation=True, user_rate_limit_rpm=600, user_rate_limit_burst=100),
+    )
+
+    assert client.get("/v1/admin/recent").json() == []
+
+    # Send 33 requests so ring buffer trims oldest 3, ending with guardrail-blocked local, cache hit, then cloud
+    for _ in range(30):
+        assert (
+            client.post("/v1/chat/completions", json={"prompt": "Hello!", "model": "local", "max_tokens": 20}).status_code
+            == 200
+        )
+    assert client.post("/v1/chat/completions", json={"prompt": "What is the capital of Japan in 2025?"}).status_code == 200
+    assert client.post("/v1/chat/completions", json={"prompt": "What is the capital of Japan?"}).status_code == 200
+    assert client.post("/v1/chat/completions", json={"prompt": "Write a Python binary search function"}).status_code == 200
+    assert (
+        client.post(
+            "/v1/chat/completions",
+            json={"prompt": "Write a Python binary search function", "simulate_cloud_outage": True},
+        ).status_code
+        == 200
+    )
+
+    recent = client.get("/v1/admin/recent").json()
+    assert len(recent) == 30
+    assert recent[0]["route"] == "LOCAL_AUTO_FAILOVER_FROM_CLOUD"
+    assert recent[0]["failover_triggered"] is True
+    assert recent[0]["circuit_breaker_state"] == "CLOSED"
+    assert recent[1]["route"] == "CLOUD"
+    assert recent[1]["model"] == "gemini-3.5-flash-lite"
+    assert recent[1]["status_code"] == 200
+    assert recent[1]["complexity_score"] is not None
+    assert recent[1]["complexity_breakdown"]["code_syntax"] > 0
+    assert recent[1]["circuit_breaker_state"] == "CLOSED"
+    assert recent[1]["saved_usd"] == 0.0
+    assert recent[2]["route"] == "REDIS_VECTOR_CACHE"
+    assert recent[2]["cache_hit"] is True
+    assert recent[2]["similarity_score"] == 0.99
+    assert recent[2]["complexity_breakdown"] is not None
+    assert recent[2]["circuit_breaker_state"] == "CLOSED"
+    assert recent[2]["saved_usd"] > 0
+    assert recent[3]["route"] == "LOCAL"
+    assert recent[3]["guardrail_blocked"] is True
+    assert recent[4]["route"] == "LOCAL"
+    assert recent[4]["guardrail_blocked"] is False
+    assert "prompt" not in recent[0]
+
+    stats = client.get("/v1/admin/stats").json()
+    assert stats["fast_tier_status"] == "up"
+    assert stats["local_model"] == "llama3.2:1b"
+    assert stats["cloud_model"] == "gemini-3.5-flash-lite"
+    assert stats["allow_outage_simulation"] is True
+    assert stats["allow_model_override"] is True
+    assert stats["complexity_threshold"] == 0.35
+    assert stats["similarity_threshold"] == 0.85
 
 
 def test_simulate_cloud_outage_ignored_unless_enabled() -> None:

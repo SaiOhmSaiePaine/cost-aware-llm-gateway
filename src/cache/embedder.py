@@ -101,14 +101,6 @@ class OnnxEmbedder:
                     self._put_cached(new_entries)
         return [results[k] for k in keys]
 
-    def embed(self, text: str) -> bytes:
-        """Synchronously embed one string (<0.05ms on LRU hit, ~1.5ms warm ONNX inference)."""
-        # all-MiniLM-L6-v2 truncates at 256 tokens (~1k chars); slicing [:2000] avoids storing/tokenizing 100k chars
-        key = _normalize_key(text)[:_MAX_EMBED_CHARS]
-        if (hit := self._get_cached(key)) is not None:
-            return hit
-        return self.embed_batch([key])[0]
-
     def _on_flush_done(self, task: asyncio.Task[None]) -> None:
         # Runs even if the task is cancelled before its coroutine enters try/finally.
         if self._flush_task is task:

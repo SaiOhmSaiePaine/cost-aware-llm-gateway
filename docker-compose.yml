@@ -28,7 +28,7 @@ services:
         required: false
     environment:
       REDIS_URL: redis://redis:6379/0
-      LOCAL_BASE_URL: http://host.docker.internal:11434/v1
+      LOCAL_BASE_URL: ${LOCAL_BASE_URL:-http://host.docker.internal:11434/v1}
     volumes:
       - ./src:/app/src:ro
     extra_hosts:

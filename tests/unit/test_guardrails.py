@@ -21,6 +21,10 @@ from src.cache.guardrails import extract_negations, extract_numbers, passes_guar
         ("Balance is -500 dollars", "Balance is 500 dollars"),
         ("Explain ipv4", "Explain ipv6"),
         ("Compare sha256 and md5", "Compare sha512 and md5"),
+        ("Translate 'good morning' into Spanish.", "Translate 'good morning' into French."),
+        ("translate good morning into spanish", "translate good morning into french"),
+        ("How do I install Python on macOS?", "How do I install Python on Windows?"),
+        ("What is the capital of France?", "What is the capital of Germany?"),
     ],
 )
 def test_blocks_divergent_prompts(new: str, cached: str) -> None:
@@ -31,6 +35,7 @@ def test_blocks_divergent_prompts(new: str, cached: str) -> None:
     ("new", "cached"),
     [
         ("Translate 'hello friend' into Spanish.", "Can you translate hello friend to Spanish?"),
+        ("What is the capital of Japan?", "what is the capital of japan?"),
         ("What happened in 2024?", "what happened in 2024"),  # trailing punctuation ignored
         ("Price is $1,000", "price is 1000"),  # thousands separator ignored
         ("Don't use recursion", "Do not use recursion"),  # contraction == 'not'

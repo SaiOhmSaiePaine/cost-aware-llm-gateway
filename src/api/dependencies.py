@@ -96,7 +96,7 @@ def authenticate_admin(
     request: Request,
     services: Annotated[GatewayServices, Depends(get_services)],
 ) -> None:
-    """Guard /v1/admin/stats and /metrics with ADMIN_API_KEY (never accept chat tenant keys)."""
+    """Guard /v1/admin/* and /metrics with ADMIN_API_KEY (never accept chat tenant keys)."""
     admin_key = services.settings.admin_api_key
     if admin_key is None:
         if services.settings.api_keys:

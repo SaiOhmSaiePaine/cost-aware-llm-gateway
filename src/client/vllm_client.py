@@ -10,10 +10,20 @@ from src.client.base import ChatTurn, FinishReason, LLMClient, LLMResult, Upstre
 class OpenAICompatibleClient(LLMClient):
     """Calls POST {base_url}/chat/completions over a pooled httpx.AsyncClient."""
 
-    def __init__(self, base_url: str, model: str, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        timeout_seconds: float,
+        api_key: str | None = None,
+        default_max_tokens: int | None = 512,
+    ) -> None:
         self.name = f"local:{model}"
         self._model = model
-        self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds)
+        self._default_max_tokens = default_max_tokens
+        clean_key = api_key.strip() if api_key else ""
+        headers = {"Authorization": f"Bearer {clean_key}"} if clean_key else None
+        self._http = httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds, headers=headers)
 
     async def complete(
         self,
@@ -25,11 +35,14 @@ class OpenAICompatibleClient(LLMClient):
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": [{"role": m.role, "content": m.content} for m in messages],
-            "max_tokens": max_tokens if max_tokens is not None else 512,
             "stream": False,
         }
+        effective_max_tokens = max_tokens if max_tokens is not None else self._default_max_tokens
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = effective_max_tokens
         if temperature is not None:
             payload["temperature"] = temperature
+            
         try:
             response = await self._http.post("/chat/completions", json=payload)
             response.raise_for_status()
@@ -37,10 +50,13 @@ class OpenAICompatibleClient(LLMClient):
             choice: dict[str, Any] = body["choices"][0]
             text: str = choice["message"]["content"]
             finish_reason: FinishReason = "length" if choice.get("finish_reason") == "length" else "stop"
+
         except httpx.TimeoutException as exc:
             raise UpstreamError(self.name, f"timeout: {exc!r}") from exc
+        
         except httpx.HTTPError as exc:
             raise UpstreamError(self.name, f"http error: {exc!r}") from exc
+        
         except (KeyError, IndexError, ValueError, TypeError) as exc:
             raise UpstreamError(self.name, f"malformed response: {exc!r}") from exc
 

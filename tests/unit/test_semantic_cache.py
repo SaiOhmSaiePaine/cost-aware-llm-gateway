@@ -379,9 +379,18 @@ async def test_user_isolation_prevents_cross_tenant_hit_and_guardrail_prompt_lea
     assert alice_hit.answer == "2023 payroll summary"
 
     await cache.store("p", "a", b"\x00" * 1536, "sys", "LOCAL", "alice")
+    key1 = pipe_mock.hset.call_args.args[0]
     stored = pipe_mock.hset.call_args.kwargs["mapping"]
     assert stored["user"] == "alice"
     assert f"@user_tag:{{{stored['user_tag']}}}" in ft_mock.search.call_args.args[0].query_string()
+
+    # Deterministic keys deduplicate concurrent cold writes for identical normalized prompts, while isolating users/routes
+    await cache.store("  P  ", "a2", b"\x00" * 1536, " SYS ", "LOCAL", "alice")
+    assert pipe_mock.hset.call_args.args[0] == key1
+    await cache.store("p", "a", b"\x00" * 1536, "sys", "LOCAL", "bob")
+    assert pipe_mock.hset.call_args.args[0] != key1
+    await cache.store("p", "a", b"\x00" * 1536, "sys", "CLOUD", "alice")
+    assert pipe_mock.hset.call_args.args[0] != key1
 
 
 @pytest.mark.anyio

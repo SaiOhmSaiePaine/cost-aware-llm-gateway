@@ -1,5 +1,6 @@
 """FastAPI application factory with lifespan-managed connection pools."""
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -34,11 +35,18 @@ def _build_services(settings: Settings) -> GatewayServices:
         settings.embedding_model, settings.embedding_dim, cache_dir=settings.embedding_cache_dir
     )
     api_key = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else None
+    local_api_key = settings.local_api_key.get_secret_value() if settings.local_api_key else None
 
     if api_key is None:
         logger.error("gemini_api_key_missing", extra={"effect": "cloud tier will always fail over"})
     model_router = ModelRouter(
-        local=OpenAICompatibleClient(settings.local_base_url, settings.local_model, settings.local_timeout_seconds),
+        local=OpenAICompatibleClient(
+            settings.local_base_url,
+            settings.local_model,
+            settings.local_timeout_seconds,
+            api_key=local_api_key,
+            default_max_tokens=settings.local_default_max_tokens,
+        ),
         cloud=GeminiClient(api_key, settings.cloud_model, settings.cloud_timeout_seconds),
         breaker=CircuitBreaker(settings.breaker_failure_threshold, settings.breaker_recovery_timeout_seconds),
         settings=settings,
@@ -92,7 +100,14 @@ def create_app() -> FastAPI:
     async def _upstream_error_handler(request: Request, exc: UpstreamError) -> JSONResponse:
         services = request.app.state.services
         user = getattr(request.state, "user", "anonymous")
-        services.stats.record_upstream_error(services.router.breaker.state, user=user)
+        start = getattr(request.state, "start_time", None)
+        latency_ms = round((time.perf_counter() - start) * 1000, 2) if start is not None else 0.0
+        services.stats.record_upstream_error(
+            services.router.breaker.state,
+            user=user,
+            failover=exc.failover_attempted,
+            latency_ms=latency_ms,
+        )
         logger.error("all_upstreams_failed", 
                      extra={"provider": exc.provider, 
                             "error": str(exc)})

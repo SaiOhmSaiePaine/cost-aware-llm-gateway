@@ -40,9 +40,11 @@ class Settings(BaseSettings):
     complexity_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     allow_model_override: bool = True
 
-    # --- Local model (Ollama / vLLM, OpenAI-compatible API) ---
+    # --- Local / fast model (Ollama / vLLM / Groq, OpenAI-compatible API) ---
     local_base_url: str = "http://localhost:11434/v1"
+    local_api_key: SecretStr | None = None
     local_model: str = "llama3.2:1b"
+    local_default_max_tokens: int | None = Field(default=512, ge=1, le=8192)
     local_timeout_seconds: float = Field(default=60.0, gt=0)
     local_max_concurrent: int = Field(default=4, ge=1)
     local_max_queue: int = Field(default=4, ge=0)
