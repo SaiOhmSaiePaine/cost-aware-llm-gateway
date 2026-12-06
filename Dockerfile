@@ -13,9 +13,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install -r requirements.txt
 
-RUN --mount=type=cache,target=/root/.cache/fastembed \
-    /opt/venv/bin/python -c "from fastembed import TextEmbedding; list(TextEmbedding('sentence-transformers/all-MiniLM-L6-v2', cache_dir='/root/.cache/fastembed').embed(['warmup']))" \
-    && cp -a /root/.cache/fastembed/. /opt/fastembed_cache/
+RUN --mount=type=cache,target=/root/.cache/fastembed-bge-small \
+    rm -rf /opt/fastembed_cache && mkdir -p /opt/fastembed_cache \
+    && /opt/venv/bin/python -c "from fastembed import TextEmbedding; list(TextEmbedding('BAAI/bge-small-en-v1.5', cache_dir='/root/.cache/fastembed-bge-small').embed(['warmup']))" \
+    && cp -a /root/.cache/fastembed-bge-small/. /opt/fastembed_cache/
 
 FROM python:3.11-slim AS runtime
 

@@ -42,7 +42,7 @@ _COMPLEX_PROMPTS = (
 _LONG_RAG_CONTEXT = (
     "Regional support teams observed a brief billing banner delay during morning invoice processing "
     "while replica backups finished cleanly across every zone without impacting customer checkouts. "
-) * 7  # >1,100 chars to exercise _MAX_CACHEABLE_CHARS bypass
+) * 14  # >2,200 chars to exercise _MAX_SEMANTIC_CACHE_CHARS bypass
 
 
 def _alpha_word(n: int) -> str:

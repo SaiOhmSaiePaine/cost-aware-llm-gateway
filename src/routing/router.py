@@ -12,6 +12,7 @@ from src.routing.circuit_breaker import BreakerState, CircuitBreaker
 from src.routing.classifier import (
     ComplexityResult,
     RouteTier,
+    RouterProbe,
     SemanticCentroids,
     score_prompt_complexity,
 )
@@ -54,12 +55,14 @@ class ModelRouter:
         breaker: CircuitBreaker,
         settings: Settings,
         centroids: SemanticCentroids | None = None,
+        probe: RouterProbe | None = None,
     ) -> None:
         self._local = local
         self._cloud = cloud
         self._breaker = breaker
         self._settings = settings
         self._centroids = centroids
+        self._probe = probe
         self._local_sem = asyncio.Semaphore(settings.local_max_concurrent)
         self._cloud_sem = asyncio.Semaphore(settings.cloud_max_concurrent)
         self._local_in_flight = 0
@@ -76,6 +79,9 @@ class ModelRouter:
     def set_centroids(self, centroids: SemanticCentroids | None) -> None:
         self._centroids = centroids
 
+    def set_probe(self, probe: RouterProbe | None) -> None:
+        self._probe = probe
+
     def is_explicit_override(self, model: str) -> bool:
         return self._settings.allow_model_override and model.strip().lower() in {
             "local",
@@ -85,13 +91,22 @@ class ModelRouter:
         }
 
     def classify(
-        self, prompt: str, vector: bytes | None = None, model: str = "auto-router"
+        self,
+        prompt: str,
+        vector: bytes | None = None,
+        model: str = "auto-router",
+        *,
+        system_prompt: str = "",
+        turn_count: int = 1,
     ) -> ComplexityResult:
         result = score_prompt_complexity(
             prompt,
             threshold=self._settings.complexity_threshold,
             vector=vector,
             centroids=self._centroids,
+            probe=self._probe,
+            system_prompt=system_prompt,
+            turn_count=turn_count,
         )
         if not self._settings.allow_model_override:
             return result

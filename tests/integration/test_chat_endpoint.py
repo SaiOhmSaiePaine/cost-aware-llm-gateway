@@ -57,6 +57,7 @@ def _build_test_client(
 
     redis_mock = MagicMock()
     redis_mock.ping = AsyncMock(return_value=True)
+    redis_mock.hmget = AsyncMock(return_value=[None, None, None, None, None])
     ft_mock = MagicMock()
     ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=cached_docs or []))
     redis_mock.ft.return_value = ft_mock
@@ -119,7 +120,7 @@ def test_chat_completions_local_cloud_and_cache_hit() -> None:
 
     # 4. Health, Admin stats, and Prometheus /metrics verify telemetry
     health = client.get("/health").json()
-    assert health == {"status": "ok", "redis": "up", "circuit_breaker_state": "CLOSED"}
+    assert health == {"status": "ok", "redis": "up", "embedder": "up", "circuit_breaker_state": "CLOSED"}
     stats = client.get("/v1/admin/stats").json()
     assert stats["local_routed_calls"] == 5
     assert stats["cloud_routed_calls"] == 1
@@ -174,6 +175,15 @@ def test_chat_completions_cache_hit_and_stream_rejected() -> None:
     assert r_bounded.status_code == 200
     assert r_bounded.headers["X-Gateway-Cache-Hit"] == "false"
 
+    # Deterministic temperature=0.0 still uses cache; stochastic temperature>0 bypasses cache
+    r_temp0 = client.post("/v1/chat/completions", json={"prompt": "What is the capital of Japan?", "temperature": 0.0})
+    assert r_temp0.status_code == 200
+    assert r_temp0.headers["X-Gateway-Cache-Hit"] == "true"
+
+    r_temp_high = client.post("/v1/chat/completions", json={"prompt": "What is the capital of Japan?", "temperature": 0.7})
+    assert r_temp_high.status_code == 200
+    assert r_temp_high.headers["X-Gateway-Cache-Hit"] == "false"
+
     # Explicit model override with cache bypassed skips ONNX embedding entirely
     r_skip_embed = client.post(
         "/v1/chat/completions",
@@ -182,11 +192,20 @@ def test_chat_completions_cache_hit_and_stream_rejected() -> None:
     assert r_skip_embed.status_code == 200
     assert r_skip_embed.json()["gateway_metadata"].get("onnx_embed_ms") is None
 
-    # Prompts past the embedder's ~256-token window bypass cache (different tails embed identically)
-    long_prompt = "Here is our quarterly report. " * 40 + "Question: what is the capital of Japan?"
+    # Prompts past the 512-token semantic window (>2000 chars) bypass HNSW KNN (while exact HMGET still works)
+    long_prompt = "Here is our quarterly report. " * 75 + "Question: what is the capital of Japan?"
     r_long = client.post("/v1/chat/completions", json={"prompt": long_prompt})
     assert r_long.status_code == 200
     assert r_long.headers["X-Gateway-Cache-Hit"] == "false"
+
+    # Exact repeat of a >2000-char prompt hits O(1) pipelined HMGET fast path
+    services.redis.pipeline.return_value.execute = AsyncMock(
+        return_value=[[None] * 5, [long_prompt.encode(), b"Exact long answer", b"", b"", b"LOCAL"]]
+    )
+    r_long_exact = client.post("/v1/chat/completions", json={"prompt": long_prompt})
+    assert r_long_exact.status_code == 200
+    assert r_long_exact.headers["X-Gateway-Cache-Hit"] == "true"
+    assert r_long_exact.json()["choices"][0]["message"]["content"] == "Exact long answer"
 
     r_stream = client.post("/v1/chat/completions", json={"prompt": "Hi", "stream": True})
     assert r_stream.status_code == 400
@@ -238,11 +257,11 @@ def test_truncated_length_response_not_cached_and_multi_turn_code_routes_cloud()
 
     # Truncated (finish_reason="length") response must propagate finish_reason and skip Redis cache write
     services.router._local = _StubLLM("llama3.2:1b", "cut off mid-sent", finish_reason="length")
-    before_writes = pipe_mock.execute.await_count
+    before_writes = pipe_mock.hset.call_count
     r_trunc = client.post("/v1/chat/completions", json={"prompt": "Tell me a short story"})
     assert r_trunc.status_code == 200
     assert r_trunc.json()["choices"][0]["finish_reason"] == "length"
-    assert pipe_mock.execute.await_count == before_writes
+    assert pipe_mock.hset.call_count == before_writes
 
 
 def test_guardrail_block_embedder_failure_circuit_open_and_degraded_health() -> None:
@@ -278,13 +297,18 @@ def test_guardrail_block_embedder_failure_circuit_open_and_degraded_health() -> 
     assert r_open.status_code == 200
     assert r_open.headers["X-Gateway-Route"] == "LOCAL_CIRCUIT_OPEN_FALLBACK"
 
-    # 4. Redis ping failure reports status="degraded" on /health
+    # 4. Redis ping failure and unavailable embedder each report status="degraded" on /health
     from redis.exceptions import RedisError
 
     services.redis.ping = AsyncMock(side_effect=RedisError("connection refused"))
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "degraded", "redis": "down", "circuit_breaker_state": "OPEN"}
+    assert health.json() == {"status": "degraded", "redis": "down", "embedder": "up", "circuit_breaker_state": "OPEN"}
+
+    services.redis.ping = AsyncMock(return_value=True)
+    services.embedder._model = None
+    health_no_emb = client.get("/health")
+    assert health_no_emb.json() == {"status": "degraded", "redis": "up", "embedder": "down", "circuit_breaker_state": "OPEN"}
     metrics_text = client.get("/metrics").text
     assert "gateway_guardrail_blocks_total" in metrics_text
     assert "gateway_circuit_breaker_state 2.0" in metrics_text
@@ -485,8 +509,8 @@ def test_admin_recent_returns_bounded_live_traces() -> None:
     assert stats["cloud_model"] == "gemini-3.5-flash-lite"
     assert stats["allow_outage_simulation"] is True
     assert stats["allow_model_override"] is True
-    assert stats["complexity_threshold"] == 0.35
-    assert stats["similarity_threshold"] == 0.85
+    assert stats["complexity_threshold"] == 0.50
+    assert stats["similarity_threshold"] == 0.88
 
 
 def test_simulate_cloud_outage_ignored_unless_enabled() -> None:
@@ -565,6 +589,48 @@ async def test_load_runner_50_concurrent_mixed_prompts() -> None:
         if route != "ALL":
             assert metrics["p50_ms"] >= 0
             assert metrics["p95_ms"] >= metrics["p50_ms"]
+
+
+def test_asymmetric_cloud_cache_reuse_and_system_prompt_routing() -> None:
+    cloud_doc = SimpleNamespace(
+        prompt="Explain binary search briefly",
+        system_prompt="",
+        route="CLOUD",
+        answer="High-quality cloud explanation of binary search",
+        vector_distance="0.03",
+    )
+    client, _ = _build_test_client(cached_docs=[cloud_doc])
+
+    # Auto-routed LOCAL prompt reuses cached CLOUD answer
+    r_auto = client.post("/v1/chat/completions", json={"prompt": "Explain binary search briefly"})
+    assert r_auto.status_code == 200
+    assert r_auto.headers["X-Gateway-Cache-Hit"] == "true"
+    assert r_auto.json()["choices"][0]["message"]["content"] == "High-quality cloud explanation of binary search"
+
+    # Explicit model="local" override stays isolated to LOCAL cache (misses CLOUD entry)
+    r_explicit_local = client.post(
+        "/v1/chat/completions", json={"prompt": "Explain binary search briefly", "model": "local"}
+    )
+    assert r_explicit_local.status_code == 200
+    assert r_explicit_local.headers["X-Gateway-Cache-Hit"] == "false"
+    assert r_explicit_local.headers["X-Gateway-Route"] == "LOCAL"
+
+    # Complex system_prompt routes a short user message to CLOUD
+    r_sys = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a principal distributed systems architect. Strictly validate every invariant and emit a valid JSON schema report.",
+                },
+                {"role": "user", "content": "Process this input."},
+            ]
+        },
+    )
+    assert r_sys.status_code == 200
+    assert r_sys.headers["X-Gateway-Route"] == "CLOUD"
+
 
 
 

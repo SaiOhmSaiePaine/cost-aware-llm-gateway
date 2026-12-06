@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from src.api.schemas import ChatCompletionRequest
-from src.cache.embedder import OnnxEmbedder
+from src.cache.embedder import OnnxEmbedder, slice_for_embed
 from src.cache.semantic_cache import SemanticCache
 from src.client.base import ChatTurn, LLMClient, LLMResult
 from src.config import Settings
@@ -85,6 +85,21 @@ async def test_aembed_updates_lru_recency_and_evicts_least_recently_used(monkeyp
     assert embedder.call_count() == 5  # type: ignore[attr-defined]
 
 
+def _make_redis_mock(docs: list[SimpleNamespace] | None = None, hmget_val: list[object] | None = None) -> tuple[MagicMock, MagicMock]:
+    ft_mock = MagicMock()
+    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs or []))
+    pipe_mock = MagicMock()
+    pipe_mock.__aenter__ = AsyncMock(return_value=pipe_mock)
+    pipe_mock.__aexit__ = AsyncMock(return_value=None)
+    pipe_mock.hmget = MagicMock()
+    pipe_mock.execute = AsyncMock(return_value=[])
+    redis_mock = MagicMock()
+    redis_mock.ft.return_value = ft_mock
+    redis_mock.hmget = AsyncMock(return_value=hmget_val if hmget_val is not None else [None, None, None, None, None])
+    redis_mock.pipeline.return_value = pipe_mock
+    return redis_mock, ft_mock
+
+
 @pytest.mark.anyio
 async def test_knn3_returns_second_neighbor_when_first_blocked_by_guardrail() -> None:
     settings = Settings()
@@ -102,10 +117,7 @@ async def test_knn3_returns_second_neighbor_when_first_blocked_by_guardrail() ->
             vector_distance="0.08",  # similarity 0.92, passes guardrails!
         ),
     ]
-    ft_mock = MagicMock()
-    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs))
-    redis_mock = MagicMock()
-    redis_mock.ft.return_value = ft_mock
+    redis_mock, _ = _make_redis_mock(docs)
 
     cache = SemanticCache(redis_mock, settings)
     res = await cache.lookup("Calculate 15% tip on $90", b"\x00" * 1536)
@@ -133,10 +145,7 @@ async def test_system_prompt_isolation_prevents_cache_collision() -> None:
             vector_distance="0.03",
         ),
     ]
-    ft_mock = MagicMock()
-    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs))
-    redis_mock = MagicMock()
-    redis_mock.ft.return_value = ft_mock
+    redis_mock, _ = _make_redis_mock(docs)
 
     cache = SemanticCache(redis_mock, settings)
     res_prof = await cache.lookup(
@@ -207,6 +216,7 @@ async def test_missing_redis_index_self_heals_on_lookup() -> None:
     ft_mock.create_index = AsyncMock(return_value=True)
     redis_mock = MagicMock()
     redis_mock.ft.return_value = ft_mock
+    redis_mock.hmget = AsyncMock(return_value=[None, None, None, None, None])
 
     cache = SemanticCache(redis_mock, settings)
     res = await cache.lookup("Hello", b"\x00" * 1536)
@@ -226,14 +236,17 @@ async def test_route_isolation_prevents_local_cache_from_serving_cloud_override(
             vector_distance="0.01",
         )
     ]
-    ft_mock = MagicMock()
-    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs))
-    redis_mock = MagicMock()
-    redis_mock.ft.return_value = ft_mock
+    redis_mock, _ = _make_redis_mock(docs)
 
     cache = SemanticCache(redis_mock, settings)
     assert (await cache.lookup("Hello", b"\x00" * 1536, route="LOCAL")).hit is True
     assert (await cache.lookup("Hello", b"\x00" * 1536, route="CLOUD")).hit is False
+
+    # Asymmetric reuse: auto-routed LOCAL allows cached CLOUD answer; CLOUD never allows LOCAL
+    docs[0].route = "CLOUD"
+    hit_cloud_from_local = await cache.lookup("Hello", b"\x00" * 1536, allowed_routes=("CLOUD", "LOCAL"))
+    assert hit_cloud_from_local.hit is True
+    assert hit_cloud_from_local.answer == "1B local reply"
 
     # Legacy/untagged cache entry (route="") must not match when a specific route is requested
     docs[0].route = ""
@@ -247,15 +260,14 @@ async def test_knn_finds_fourth_variant_past_three_guardrail_blocked_neighbors()
         SimpleNamespace(prompt=f"Calculate taxes for {yr}", system_prompt="", route="LOCAL", answer=f"Tax {yr}", vector_distance="0.02")
         for yr in (2021, 2022, 2023, 2024)
     ]
-    ft_mock = MagicMock()
-    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs))
-    redis_mock = MagicMock()
-    redis_mock.ft.return_value = ft_mock
+    redis_mock, ft_mock = _make_redis_mock(docs)
 
     cache = SemanticCache(redis_mock, settings)
     res = await cache.lookup("Calculate taxes for 2024", b"\x00" * 1536, route="LOCAL")
     query_str = ft_mock.search.call_args.args[0].query_string()
-    assert "KNN 10" in query_str and "@user_tag:" in query_str
+    assert "KNN 10" in query_str
+    for tag in ("@user_tag:", "@sys_tag:", "@route_tag:", "@model_tag:"):
+        assert tag in query_str
     assert res.hit is True
     assert res.answer == "Tax 2024"
 
@@ -287,10 +299,7 @@ async def test_corrupted_redis_doc_missing_prompt_or_answer_is_skipped() -> None
             vector_distance="0.02",
         ),
     ]
-    ft_mock = MagicMock()
-    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs))
-    redis_mock = MagicMock()
-    redis_mock.ft.return_value = ft_mock
+    redis_mock, _ = _make_redis_mock(docs)
 
     cache = SemanticCache(redis_mock, settings)
     res = await cache.lookup("What is the capital of Japan?", b"\x00" * 1536, route="LOCAL")
@@ -315,9 +324,9 @@ async def test_aembed_micro_batches_concurrent_misses_and_keep_alive() -> None:
     assert batch_sizes == [8, 2]
 
     # When recently used, keep_alive(60s) is a no-op; when idle threshold is 0s, it touches the model once
-    await embedder.keep_alive(max_idle_seconds=60.0)
+    await embedder.keep_alive(max_idle_seconds=60.0, block=True)
     assert batch_sizes == [8, 2]
-    await embedder.keep_alive(max_idle_seconds=0.0)
+    await embedder.keep_alive(max_idle_seconds=0.0, block=True)
     assert batch_sizes == [8, 2, 1]
 
 
@@ -350,14 +359,11 @@ async def test_user_isolation_prevents_cross_tenant_hit_and_guardrail_prompt_lea
             vector_distance="0.01",
         )
     ]
-    ft_mock = MagicMock()
-    ft_mock.search = AsyncMock(return_value=SimpleNamespace(docs=docs))
+    redis_mock, ft_mock = _make_redis_mock(docs)
     pipe_mock = MagicMock()
     pipe_mock.__aenter__ = AsyncMock(return_value=pipe_mock)
     pipe_mock.__aexit__ = AsyncMock(return_value=None)
     pipe_mock.execute = AsyncMock(return_value=[True, True])
-    redis_mock = MagicMock()
-    redis_mock.ft.return_value = ft_mock
     redis_mock.pipeline.return_value = pipe_mock
 
     cache = SemanticCache(redis_mock, settings)
@@ -408,7 +414,120 @@ async def test_ensure_vector_index_recreates_stale_index_missing_user_tag() -> N
     ft_mock.dropindex.assert_awaited_once_with(delete_documents=False)
     ft_mock.create_index.assert_awaited_once()
     schema_names = [f.name for f in ft_mock.create_index.call_args.kwargs["fields"]]
-    assert "user_tag" in schema_names
+    for tag in ("user_tag", "sys_tag", "route_tag", "model_tag"):
+        assert tag in schema_names
+
+
+@pytest.mark.anyio
+async def test_ensure_vector_index_handles_resp3_dicts_and_dim_mismatch() -> None:
+    from src.cache.redis_client import ensure_vector_index
+
+    # Valid RESP3 dict attributes with matching dim=384 must NOT drop/recreate the index
+    valid_attrs = [
+        {"identifier": "user_tag", "attribute": "user_tag", "type": "TAG"},
+        {"identifier": "sys_tag", "attribute": "sys_tag", "type": "TAG"},
+        {"identifier": "route_tag", "attribute": "route_tag", "type": "TAG"},
+        {"identifier": "model_tag", "attribute": "model_tag", "type": "TAG"},
+        {"identifier": "vector", "attribute": "vector", "type": "VECTOR", "dim": 384},
+    ]
+    ft_ok = MagicMock()
+    ft_ok.info = AsyncMock(return_value={"attributes": valid_attrs})
+    ft_ok.dropindex = AsyncMock(return_value=True)
+    ft_ok.create_index = AsyncMock(return_value=True)
+    redis_ok = MagicMock()
+    redis_ok.ft.return_value = ft_ok
+    assert await ensure_vector_index(redis_ok, Settings()) is True
+    ft_ok.dropindex.assert_not_awaited()
+    ft_ok.create_index.assert_not_awaited()
+
+    # Mismatched vector dim (e.g. 768 vs 384) must drop & recreate
+    wrong_dim = [*valid_attrs[:-1], {"identifier": "vector", "attribute": "vector", "type": "VECTOR", "dim": 768}]
+    ft_dim = MagicMock()
+    ft_dim.info = AsyncMock(return_value={"attributes": wrong_dim})
+    ft_dim.dropindex = AsyncMock(return_value=True)
+    ft_dim.create_index = AsyncMock(return_value=True)
+    redis_dim = MagicMock()
+    redis_dim.ft.return_value = ft_dim
+    assert await ensure_vector_index(redis_dim, Settings()) is True
+    ft_dim.dropindex.assert_awaited_once_with(delete_documents=False)
+    ft_dim.create_index.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_exact_hash_fast_path_and_miss_similarity_visibility() -> None:
+    settings = Settings()
+    # 1. Exact fast path checks multi-route in a single pipeline (CLOUD miss -> LOCAL hit) without HNSW search
+    redis_mock, ft_mock = _make_redis_mock()
+    pipe_mock = MagicMock()
+    pipe_mock.__aenter__ = AsyncMock(return_value=pipe_mock)
+    pipe_mock.__aexit__ = AsyncMock(return_value=None)
+    pipe_mock.execute = AsyncMock(
+        return_value=[
+            [None, None, None, None, None],  # CLOUD miss
+            [b"Long exact prompt", b"Exact cached answer", b"alice", b"", b"LOCAL"],  # LOCAL hit
+        ]
+    )
+    redis_mock.pipeline.return_value = pipe_mock
+
+    cache = SemanticCache(redis_mock, settings)
+    exact_res = await cache.lookup(
+        "Long exact prompt", None, user="alice", allowed_routes=("CLOUD", "LOCAL"), semantic_lookup=False
+    )
+    assert exact_res.hit is True
+    assert exact_res.answer == "Exact cached answer"
+    assert exact_res.similarity == 1.0
+    ft_mock.search.assert_not_awaited()
+
+    # 2. Exact fast path fails CLOSED on missing metadata fields, prompt hash collision, or wrong tenant
+    for bad_row in (
+        [b"Long exact prompt", b"ans", None, b"", b"LOCAL"],  # missing user metadata
+        [b"Different colliding prompt", b"ans", b"alice", b"", b"LOCAL"],  # hash collision
+        [b"Long exact prompt", b"ans", b"bob", b"", b"LOCAL"],  # cross-tenant leak
+    ):
+        r_bad, _ = _make_redis_mock(hmget_val=bad_row)
+        res_bad = await SemanticCache(r_bad, settings).lookup(
+            "Long exact prompt", None, user="alice", route="LOCAL", semantic_lookup=False
+        )
+        assert res_bad.hit is False
+
+    # 3. store(..., vector=None) omits "vector" and hashes route_tag safely (no raw punctuation)
+    pipe_store = MagicMock()
+    pipe_store.__aenter__ = AsyncMock(return_value=pipe_store)
+    pipe_store.__aexit__ = AsyncMock(return_value=None)
+    pipe_store.execute = AsyncMock(return_value=[True, True])
+    r_store, _ = _make_redis_mock()
+    r_store.pipeline.return_value = pipe_store
+    await SemanticCache(r_store, settings).store("Long prompt", "Answer", None, "", "CLOUD", "alice")
+    stored_map = pipe_store.hset.call_args.kwargs["mapping"]
+    assert "vector" not in stored_map
+    assert stored_map["route"] == "CLOUD"
+    assert stored_map["route_tag"] != "CLOUD" and len(stored_map["route_tag"]) == 8
+
+    # 4. Normal semantic miss below threshold still surfaces best neighbor similarity for debugging
+    near_doc = SimpleNamespace(
+        prompt="Unrelated neighbor",
+        system_prompt="",
+        route="LOCAL",
+        user="",
+        answer="Some answer",
+        vector_distance="0.22",  # similarity = 0.78 < 0.88
+    )
+    redis_miss, _ = _make_redis_mock(docs=[near_doc])
+    miss_res = await SemanticCache(redis_miss, settings).lookup("Fresh query", b"\x00" * 1536, route="LOCAL")
+    assert miss_res.hit is False
+    assert miss_res.guardrail_blocked is False
+    assert miss_res.similarity == pytest.approx(0.78)
+
+
+def test_slice_for_embed_preserves_head_and_tail_of_long_prompts() -> None:
+    long_text = "HEAD_MARKER " + ("x " * 1500) + " TAIL_QUESTION_MARKER"
+    sliced = slice_for_embed(long_text, max_chars=2000)
+    assert len(sliced) <= 2000
+    assert "HEAD_MARKER" in sliced
+    assert "TAIL_QUESTION_MARKER" in sliced
+    assert slice_for_embed("abcdef", max_chars=0) == ""
+    assert slice_for_embed("abcdef", max_chars=1) == "a"
+    assert slice_for_embed("abcdef", max_chars=2) == "ab"
 
 
 @pytest.mark.anyio

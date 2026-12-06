@@ -29,15 +29,15 @@ class Settings(BaseSettings):
     cache_index_name: str = "idx:llm_cache"
     cache_key_prefix: str = "cache:"
     cache_ttl_seconds: int = Field(default=86_400, gt=0)
-    similarity_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    similarity_threshold: float = Field(default=0.88, ge=0.0, le=1.0)
 
     # --- Embeddings (ONNX via FastEmbed) ---
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = Field(default=384, gt=0)
     embedding_cache_dir: str = ".cache/fastembed"
 
     # --- Complexity routing ---
-    complexity_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    complexity_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
     allow_model_override: bool = True
 
     # --- Local / fast model (Ollama / vLLM / Groq, OpenAI-compatible API) ---

@@ -21,6 +21,7 @@ from src.client.vllm_client import OpenAICompatibleClient
 from src.config import Settings, get_settings
 
 from src.routing.circuit_breaker import CircuitBreaker
+from src.routing.classifier import load_router_probe
 from src.routing.router import LocalOverloadedError, ModelRouter
 
 from src.telemetry.logger import configure_logging
@@ -67,14 +68,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings.log_level)
     services = _build_services(settings)
-    services.router.set_centroids(services.embedder.warmup())
-    await ensure_vector_index(services.redis, settings)  # never raises; logs if Redis is down
-    
+    probe = load_router_probe(expected_model=settings.embedding_model, expected_dim=settings.embedding_dim)
+    services.router.set_probe(probe)
+    # Skip embedding 32 fallback prototypes at startup when calibrated probe weights are active.
+    services.router.set_centroids(services.embedder.warmup(build_centroids=probe is None))
+    index_ready = await ensure_vector_index(services.redis, settings)  # never raises; logs if Redis is down
+    services.cache.set_index_ready(index_ready)
+
     app.state.services = services
-    logger.info("gateway_started", 
+    logger.info("gateway_started",
                 extra={
-                    "local_model": settings.local_model, 
-                    "cloud_model": settings.cloud_model
+                    "local_model": settings.local_model,
+                    "cloud_model": settings.cloud_model,
+                    "probe_loaded": probe is not None,
+                    "embedder_ready": services.embedder.is_ready,
                     })
     try:
         yield

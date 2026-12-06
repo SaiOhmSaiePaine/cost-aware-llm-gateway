@@ -22,7 +22,9 @@ router = APIRouter(tags=["chat"])
 
 ServicesDep = Annotated[GatewayServices, Depends(get_services)]
 UserDep = Annotated[str, Depends(authenticate_and_rate_limit)]
-_MAX_CACHEABLE_CHARS = 1000
+# BGE-small-en-v1.5 reads 512 tokens (~2,000+ chars); cap exact hash cache at 16KB to protect Redis RAM.
+_MAX_SEMANTIC_CACHE_CHARS = 2000
+_MAX_EXACT_CACHE_CHARS = 16_000
 
 
 def _elapsed_ms(start: float) -> float:
@@ -71,27 +73,82 @@ async def chat_completions(
     prompt = "\n".join(t.content for t in turns if t.role == "user")
     system_prompt = "\n".join(t.content for t in turns if t.role == "system")
 
-    # --- Stage 1 & 2: embed, classify tier, and look up tier-isolated semantic cache ---
-    use_cache = (
+    # --- Stage 1 & 2: embed, classify tier, and look up exact + tier-aware semantic cache ---
+    allow_cache = (
         not simulate_outage
         and body.max_tokens is None
-        and body.temperature is None
+        and (body.temperature is None or body.temperature == 0.0)
         and [t.role for t in turns if t.role != "system"] == ["user"]
-        # MiniLM reads only ~256 tokens; longer prompts with different tails embed identically
-        and len(prompt) <= _MAX_CACHEABLE_CHARS
+        and len(prompt) <= _MAX_EXACT_CACHE_CHARS
     )
-    need_vector = use_cache or not services.router.is_explicit_override(body.model)
-    vector, embed_ms = await _embed_safe(services, prompt) if need_vector else (None, None)
-    stats.record_embed(embed_ms)
-    complexity = services.router.classify(prompt, vector=vector, model=body.model)
-    target_route = RouteTarget.CLOUD if complexity.tier is RouteTier.CLOUD_FRONTIER else RouteTarget.LOCAL
-    lookup = (
-        await services.cache.lookup(
-            prompt, vector, system_prompt=system_prompt, route=target_route, user=cache_owner
+    allow_semantic_cache = allow_cache and len(prompt) <= _MAX_SEMANTIC_CACHE_CHARS
+    explicit_override = services.router.is_explicit_override(body.model)
+
+    # Explicit overrides already know target_route -> try O(1) exact hash before paying cold ONNX embed.
+    vector: bytes | None = None
+    embed_ms: float | None = None
+    lookup = None
+    if explicit_override:
+        complexity = services.router.classify(
+            prompt,
+            vector=None,
+            model=body.model,
+            system_prompt=system_prompt,
+            turn_count=len(turns),
         )
-        if use_cache and vector is not None
-        else None
-    )
+        target_route = RouteTarget.CLOUD if complexity.tier is RouteTier.CLOUD_FRONTIER else RouteTarget.LOCAL
+        allowed_routes: tuple[str, ...] = (target_route,)
+        if allow_cache:
+            lookup = await services.cache.lookup(
+                prompt,
+                None,
+                system_prompt=system_prompt,
+                user=cache_owner,
+                allowed_routes=allowed_routes,
+                semantic_lookup=False,
+            )
+            if not lookup.hit and allow_semantic_cache:
+                vector, embed_ms = await _embed_safe(services, prompt)
+                stats.record_embed(embed_ms)
+                if vector is not None:
+                    lookup = await services.cache.lookup(
+                        prompt,
+                        vector,
+                        system_prompt=system_prompt,
+                        user=cache_owner,
+                        allowed_routes=allowed_routes,
+                        semantic_lookup=True,
+                    )
+    else:
+        vector, embed_ms = await _embed_safe(services, prompt)
+        stats.record_embed(embed_ms)
+        complexity = services.router.classify(
+            prompt,
+            vector=vector,
+            model=body.model,
+            system_prompt=system_prompt,
+            turn_count=len(turns),
+        )
+        target_route = RouteTarget.CLOUD if complexity.tier is RouteTier.CLOUD_FRONTIER else RouteTarget.LOCAL
+        # Asymmetric reuse: a cached CLOUD answer can serve an auto-routed LOCAL request,
+        # while LOCAL answers never serve CLOUD.
+        allowed_routes = (
+            (RouteTarget.CLOUD,)
+            if target_route is RouteTarget.CLOUD
+            else (RouteTarget.CLOUD, RouteTarget.LOCAL)
+        )
+        lookup = (
+            await services.cache.lookup(
+                prompt,
+                vector,
+                system_prompt=system_prompt,
+                user=cache_owner,
+                allowed_routes=allowed_routes,
+                semantic_lookup=allow_semantic_cache,
+            )
+            if allow_cache
+            else None
+        )
 
     if lookup is not None and lookup.guardrail_blocked:
         stats.record_guardrail_block()
@@ -147,13 +204,19 @@ async def chat_completions(
 
     # --- Stage 4: background cache write (never cache degraded failover or truncated answers) ---
     if (
-        use_cache
-        and vector is not None
+        allow_cache
         and not dispatch.failover_triggered
         and dispatch.result.finish_reason == "stop"
     ):
+        stored_vector = vector if allow_semantic_cache else None
         background_tasks.add_task(
-            services.cache.store, prompt, dispatch.result.text, vector, system_prompt, dispatch.route, cache_owner
+            services.cache.store,
+            prompt,
+            dispatch.result.text,
+            stored_vector,
+            system_prompt,
+            dispatch.route,
+            cache_owner,
         )
 
     latency_ms = _elapsed_ms(start)

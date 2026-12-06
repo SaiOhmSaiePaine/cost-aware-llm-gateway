@@ -17,6 +17,7 @@ AdminAuthDep = Annotated[None, Depends(authenticate_admin)]
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     redis: Literal["up", "down"]
+    embedder: Literal["up", "down"]
     circuit_breaker_state: str
 
 
@@ -40,9 +41,11 @@ async def health(services: ServicesDep) -> HealthResponse:
         redis_ok = bool(await services.redis.ping())
     except (RedisError, OSError):
         redis_ok = False
+    embedder_ok = services.embedder.is_ready
     return HealthResponse(
-        status="ok" if redis_ok else "degraded",
+        status="ok" if (redis_ok and embedder_ok) else "degraded",
         redis="up" if redis_ok else "down",
+        embedder="up" if embedder_ok else "down",
         circuit_breaker_state=services.router.breaker.state,
     )
 
