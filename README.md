@@ -11,25 +11,24 @@ Every `POST /v1/chat/completions` request flows through a 4-stage asynchronous p
 ```mermaid
 flowchart LR
     Client["Client App / OpenAI SDK"] --> Gateway["FastAPI Async Gateway"]
-    Gateway -->|"1. Embed (ONNX ~2ms)"| Cache["Redis Stack HNSW Vector Cache"]
-    Cache -->|"Cosine >= 0.85 + Guardrails Pass"| Hit["Return Cached Response (<10ms, $0)"]
-    Cache -->|"Cache Miss / Guardrail Block"| Classifier["Complexity Scorer S in [0.0, 1.0]"]
-    Classifier -->|"S < 0.35 (Simple)"| Local["Local Tier: Ollama / vLLM ($0)"]
-    Classifier -->|"S >= 0.35 (Complex)"| Breaker{"Circuit Breaker"}
+    Gateway -->|"1. Embed (BGE-small ONNX)"| Classifier["Calibrated Probe P(cloud) in [0, 1]"]
+    Classifier -->|"2. Exact HMGET + Tag-Filtered HNSW >= 0.88 + Guardrails"| Hit["Return Cached Response (<10ms, $0)"]
+    Classifier -->|"Cache Miss, P < 0.50 (Simple)"| Local["Local Tier: Ollama / vLLM / Groq ($0)"]
+    Classifier -->|"Cache Miss, P >= 0.50 (Complex)"| Breaker{"Circuit Breaker"}
     Breaker -->|"CLOSED / HALF_OPEN"| Cloud["Cloud Tier: Google Gemini"]
     Breaker -->|"OPEN / Cloud Error"| Failover["Auto-Failover to Local Tier"]
 ```
 
-1. **Sub-10ms Semantic Cache + Deterministic Guardrails (`src/cache/`):**
-   * Generates 384-d normalized float32 embeddings on CPU via **ONNX Runtime (`FastEmbed`)** in $\sim 1\text{--}3\text{ms}$ (no heavy PyTorch runtime required).
-   * Queries a **Redis Stack HNSW vector index** (`COSINE` distance).
-   * Validates semantic hits ($\ge 0.85$) against a **Deterministic Guardrail** (`src/cache/guardrails.py`) that blocks false positives when numbers, years, or negation tokens diverge (e.g., `2024` vs. `2025` or `with tests` vs. `without tests`).
+1. **Sub-10ms Exact + Semantic Cache & Deterministic Guardrails (`src/cache/`):**
+   * Generates 384-d normalized float32 embeddings on CPU via **ONNX Runtime (`FastEmbed` `BAAI/bge-small-en-v1.5`, 512-token window)** with zero PyTorch bloat.
+   * Checks an `O(1)` deterministic Redis `HMGET` exact fast path first, then queries a pre-filtered **Redis Stack HNSW vector index** (`@user_tag`, `@sys_tag`, `@route_tag`, `@model_tag`, `COSINE` distance) with asymmetric `CLOUD -> LOCAL` reuse.
+   * Validates semantic hits ($\ge 0.88$) against a **Deterministic Guardrail** (`src/cache/guardrails.py`) covering numbers, arithmetic operators, negations, canonical style buckets, entities (`C`/`C++`/`C#`, lowercase tech/geo, titles/acronyms), directional order (`Celsius -> Fahrenheit`), and polar opposites.
    * Offloads cache writes (`HSET` + `EXPIRE`) to FastAPI `BackgroundTasks` so caching adds $0\text{ms}$ to user latency.
-2. **Multi-Factor Complexity Scorer (`src/routing/classifier.py`):**
-   * Scores prompt difficulty $S \in [0.0, 1.0]$ in $<1\text{ms}$ across reasoning markers, code syntax indicators, prompt volume, and simple-task discounts.
+2. **Calibrated Hybrid Complexity Router (`src/routing/classifier.py`):**
+   * Evaluates a pure-`numpy` L2-regularized logistic probe (`P(cloud) in [0.0, 1.0]`) in $<0.1\text{ms}$ over the Stage-1 384-d embedding plus 6 bounded structural features (code fences, code/SQL syntax, reasoning intent, gated simple-task discount, log volume, and `system_prompt`/multi-turn context).
 3. **Hybrid Model Dispatch & 3-State Circuit Breaker (`src/routing/` & `src/client/`):**
-   * Routes low-complexity prompts ($S < 0.35$) to a local OpenAI-compatible server (**Ollama** / **vLLM**).
-   * Routes complex reasoning/coding prompts ($S \ge 0.35$) to **Google Gemini** (`google-genai` async client), protected by a `CLOSED -> OPEN -> HALF_OPEN` circuit breaker that automatically fails over to the local model on upstream errors or timeouts.
+   * Routes low-complexity prompts ($P < 0.50$) to the fast/local OpenAI-compatible tier (**Ollama** / **vLLM** / **Groq**).
+   * Routes complex reasoning/coding prompts ($P \ge 0.50$) to **Google Gemini** (`google-genai` async client), protected by a `CLOSED -> OPEN -> HALF_OPEN` circuit breaker that automatically fails over to the fast tier on upstream errors or timeouts.
 4. **OpenAI SDK Parity & Production Observability (`src/api/` & `src/telemetry/`):**
    * Drop-in replacement for the official `openai` Python SDK (`base_url="http://localhost:8000/v1"`).
    * Enriches every response with `gateway_metadata` and trace headers (`X-Gateway-Route`, `X-Gateway-Latency-Ms`, `X-Gateway-Cache-Hit`).
